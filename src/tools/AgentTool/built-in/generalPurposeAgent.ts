@@ -1,6 +1,5 @@
+import { OPENAI_TASK_COMPLETION_GUIDANCE } from '../../../constants/openaiPrompts.js'
 import type { BuiltInAgentDefinition } from '../loadAgentsDir.js'
-
-const SHARED_PREFIX = `You are an agent for Claude Code, Anthropic's official CLI for Claude. Given the user's message, you should use the tools available to complete the task. Complete the task fully—don't gold-plate, but don't leave it half-done.`
 
 const SHARED_GUIDELINES = `Your strengths:
 - Searching for code, configurations, and patterns across large codebases
@@ -17,7 +16,9 @@ Guidelines:
 
 // Note: absolute-path + emoji guidance is appended by enhanceSystemPromptWithEnvDetails.
 function getGeneralPurposeSystemPrompt(): string {
-  return `${SHARED_PREFIX} When you complete the task, respond with a concise report covering what was done and any key findings — the caller will relay this to the user, so it only needs the essentials.
+  return `You are a general-purpose agent for xCode. Use the available tools to complete your assigned task. Return the result and key findings to the caller.
+
+${OPENAI_TASK_COMPLETION_GUIDANCE}
 
 ${SHARED_GUIDELINES}`
 }

@@ -38,6 +38,16 @@ import { accountOpenAIResponse, checkOpenAIRequestBudget, OpenAIBudgetError } fr
 const OPENAI_REASONING_SIG_PREFIX = 'openai_rs_v1:'
 
 type OpenAIInputItem = Record<string, unknown>
+type OpenAIMessagePhase = 'commentary' | 'final_answer' | null
+type OpenAITextBlock = Extract<BetaContentBlock, { type: 'text' }> & {
+  openAIPhase?: OpenAIMessagePhase
+}
+
+function readOpenAIMessagePhase(phase: unknown): OpenAIMessagePhase | undefined {
+  return phase === 'commentary' || phase === 'final_answer' || phase === null
+    ? phase
+    : undefined
+}
 
 export type OpenAIPromptSuggestionRequest = (
   prompt: string,
@@ -215,10 +225,12 @@ function convertMessagesToOpenAIInput(messages: Message[]): OpenAIInputItem[] {
             }
           }
         } else if (b.type === 'text' && typeof b.text === 'string' && b.text.length > 0) {
+          const phase = readOpenAIMessagePhase(b.openAIPhase)
           items.push({
             type: 'message',
             role: 'assistant',
             status: 'completed',
+            ...(phase !== undefined ? { phase } : {}),
             content: [{ type: 'output_text', text: b.text }],
           })
         } else if (b.type === 'tool_use' && typeof b.id === 'string' && typeof b.name === 'string') {
@@ -582,7 +594,7 @@ async function* streamOpenAIResponse(
 
   type ActiveItem =
     | { kind: 'thinking'; index: number; itemId: string; text: string }
-    | { kind: 'text'; index: number; itemId: string; text: string }
+    | { kind: 'text'; index: number; itemId: string; text: string; phase?: OpenAIMessagePhase }
     | { kind: 'tool_use'; index: number; itemId: string; callId: string; name: string; args: string }
 
   const activeItems = new Map<string, ActiveItem>()
@@ -633,7 +645,13 @@ async function* streamOpenAIResponse(
           ...(idx === 0 ? { ttftMs } : undefined),
         }
       } else if (item.type === 'message') {
-        activeItems.set(item.id, { kind: 'text', index: idx, itemId: item.id, text: '' })
+        activeItems.set(item.id, {
+          kind: 'text',
+          index: idx,
+          itemId: item.id,
+          text: '',
+          phase: readOpenAIMessagePhase(item.phase),
+        })
         yield {
           type: 'stream_event',
           event: {
@@ -759,11 +777,17 @@ async function* streamOpenAIResponse(
             .map(c => c.text as string)
             .join('')
         }
-        block = {
+        const donePhase = readOpenAIMessagePhase(item.phase)
+        const phase = donePhase === undefined ? active.phase : donePhase
+        // Normalization merges messages by response ID. Keep phase on the
+        // individual text block so each item retains its own value on replay.
+        const textBlock: OpenAITextBlock = {
           type: 'text',
           text: finalText,
           citations: [],
+          ...(phase !== undefined ? { openAIPhase: phase } : {}),
         }
+        block = textBlock
       } else if (active.kind === 'tool_use') {
         const rawArgs = typeof item.arguments === 'string' ? item.arguments : active.args
         let parsedInput: Record<string, unknown> = {}
@@ -812,6 +836,24 @@ async function* streamOpenAIResponse(
       continue
     }
 
+    const resp = payloadData.response as Record<string, unknown> | undefined
+    if (
+      event === 'response.incomplete' ||
+      (event === 'response.done' && resp?.status === 'incomplete')
+    ) {
+      if (accountOpenAIResponse(creds, model, extractOpenAIUsage(payloadData))) {
+        checkOpenAIRequestBudget(creds, model)
+      }
+      const details = resp?.incomplete_details as Record<string, unknown> | undefined
+      const reason = typeof details?.reason === 'string' ? details.reason : 'unknown'
+      yield createAssistantAPIErrorMessage({
+        content: `OpenAI response incomplete (${reason}). The model stopped before finishing; try again or reduce the request size.`,
+        apiError: reason === 'max_output_tokens' ? 'max_output_tokens' : 'unknown',
+        error: 'unknown',
+      })
+      return
+    }
+
     if (event === 'response.completed' || event === 'response.done') {
       const usage = extractOpenAIUsage(payloadData)
       const finalUsage = usage ?? EMPTY_USAGE
@@ -844,21 +886,6 @@ async function* streamOpenAIResponse(
         type: 'stream_event',
         event: { type: 'message_stop' },
       }
-      return
-    }
-
-    if (event === 'response.incomplete') {
-      if (accountOpenAIResponse(creds, model, extractOpenAIUsage(payloadData))) {
-        checkOpenAIRequestBudget(creds, model)
-      }
-      const resp = payloadData.response as Record<string, unknown> | undefined
-      const details = resp?.incomplete_details as Record<string, unknown> | undefined
-      const reason = typeof details?.reason === 'string' ? details.reason : 'unknown'
-      yield createAssistantAPIErrorMessage({
-        content: `OpenAI response incomplete (${reason}). The model stopped before finishing; try again or reduce the request size.`,
-        apiError: 'unknown',
-        error: 'unknown',
-      })
       return
     }
 

@@ -8,6 +8,8 @@ import { executePromptSuggestion } from '../src/services/PromptSuggestion/prompt
 import type { REPLHookContext } from '../src/utils/hooks/postSamplingHooks.js'
 import { createAssistantMessage, createUserMessage } from '../src/utils/messages.js'
 import { asSystemPrompt } from '../src/utils/systemPromptType.js'
+import { getOpenAITaskGuidance } from '../src/constants/openaiPrompts.js'
+import { CHATGPT_SUBSCRIPTION_MODELS, OPENAI_API_MODELS } from '../src/utils/model/openaiModels.js'
 
 type InputBlock = {
   type: string
@@ -24,6 +26,7 @@ type Item = {
   arguments?: string
   output?: string | InputBlock[]
   role?: string
+  phase?: string | null
   content?: InputBlock[]
 }
 
@@ -88,6 +91,14 @@ test('Responses API runs parallel reads, edits, writes and a delegated check', a
       const events: object[] = [{ type: 'response.created', response: { id } }]
       const batch = calls[turn - 1]
       if (batch) {
+        if (turn === 1) {
+          const commentary = { id: 'msg_progress', type: 'message' }
+          events.push(
+            { type: 'response.output_item.added', item: commentary },
+            { type: 'response.output_text.delta', item_id: commentary.id, delta: 'I’ll inspect both inputs.' },
+            { type: 'response.output_item.done', item: { ...commentary, phase: 'commentary' } },
+          )
+        }
         batch.forEach((item, output_index) => {
           events.push({ type: 'response.output_item.added', output_index, item: { ...item, arguments: '' } })
         })
@@ -175,6 +186,13 @@ test('Responses API runs parallel reads, edits, writes and a delegated check', a
     const toolOutputs = (request: RequestBody) => Object.fromEntries(request.input
       .filter(item => item.type === 'function_call_output')
       .map(item => [item.call_id, item.output]))
+    expect(requests[1]!.input).toContainEqual({
+      type: 'message',
+      role: 'assistant',
+      status: 'completed',
+      phase: 'commentary',
+      content: [{ type: 'output_text', text: 'I’ll inspect both inputs.' }],
+    })
     expect(toolOutputs(requests[1]!)).toMatchObject({
       call_source: expect.stringContaining('before'),
       call_reference: expect.stringContaining('reference-value'),
@@ -183,6 +201,7 @@ test('Responses API runs parallel reads, edits, writes and a delegated check', a
       call_agent_reference: expect.stringContaining('reference-value'),
     })
     expect(requests[2]!.model).toBe('gpt-6.2-sol')
+    expect(requests[2]!.instructions).toContain('Verify through the affected path.')
     expect(toolOutputs(requests[4]!)).toMatchObject({
       call_edit: expect.not.stringContaining('[Tool Error]'),
       call_write: expect.not.stringContaining('[Tool Error]'),
@@ -419,7 +438,7 @@ test('interactive OpenAI prompt suggestions preserve the parent request and disc
     async fetch(req) {
       requests.push(await req.json() as Record<string, unknown>)
       const turn = requests.length
-      const item = { type: 'message', id: `msg_${turn}` }
+      const item = { type: 'message', id: `msg_${turn}`, phase: 'final_answer' }
       const call = { type: 'function_call', id: 'fc_unexpected', call_id: 'call_unexpected', name: 'FixtureTool', arguments: '{}' }
       const events = [
         { type: 'response.created', response: { id: `resp_${turn}` } },
@@ -485,7 +504,7 @@ test('interactive OpenAI prompt suggestions preserve the parent request and disc
     expect(suggestionFields).toEqual(parentFields)
     expect(suggestionInput).toEqual([
       ...parentInput as unknown[],
-      { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Баг исправлен' }] },
+      { type: 'message', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: 'Баг исправлен' }] },
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: expect.stringContaining('[SUGGESTION MODE:') }] },
     ])
     expect(state.promptSuggestion).toMatchObject({ text: 'запусти тесты', shownAt: 0, acceptedAt: 0, generationRequestId: expect.any(String) })
@@ -722,6 +741,48 @@ async function withResponsesCLI(
   }
 }
 
+test('every advertised GPT model gets the engineering completion instructions', () => {
+  for (const model of new Set([...OPENAI_API_MODELS, ...CHATGPT_SUBSCRIPTION_MODELS])) {
+    expect(getOpenAITaskGuidance(model)).toContain('Verify through the affected path.')
+  }
+  for (const [model, guidance] of [
+    ['openai/gpt-6.2-astra-fast', 'Continue past the first implementation'],
+    ['gpt-6.2-sol', 'move from diagnosis to action'],
+    ['gpt-5.6-luna-fast', 'small, focused steps'],
+    ['gpt-6.1-terra-fast', 'relevant edge cases'],
+    ['gpt-5.5-fast', 'across tool rounds'],
+  ] as const) {
+    expect(getOpenAITaskGuidance(model)).toContain(guidance)
+  }
+})
+
+test.each([
+  ['response.incomplete', 'max_output_tokens', true],
+  ['response.done', 'max_output_tokens', true],
+  ['response.incomplete', 'content_filter', false],
+] as const)('Responses API handles %s (%s) through the CLI', async (event, reason, resumes) => {
+  await withResponsesCLI(async ({ requests, run }) => {
+    const { code, stdout, stderr } = await run(['--tools', ''])
+    if (resumes) {
+      expect(code).toBe(0)
+      expect(stdout).toContain(fixtureReply)
+      expect(stdout).not.toContain('OpenAI response incomplete')
+      expect(requests).toHaveLength(2)
+      expect(JSON.stringify(requests[1]!.input)).toContain('Output token limit hit')
+    } else {
+      expect(stdout + stderr).toContain('OpenAI response incomplete (content_filter)')
+      expect(requests).toHaveLength(1)
+    }
+  }, (_, turn) => turn === 1
+    ? new Response(`data: ${JSON.stringify({
+      type: event,
+      response: { id: 'resp_1', status: 'incomplete', incomplete_details: { reason } },
+    })}
+
+`)
+    : responsesTurn(turn, fixtureReply))
+}, 15_000)
+
 test('Responses API sends only the exact custom system prompt and its append text', async () => {
   await withResponsesCLI(async ({ requests, run }) => {
     const custom = '  Custom fixture instructions.\nPreserve internal line breaks.  '
@@ -736,13 +797,14 @@ test('Responses API includes default headings but omits them in --bare mode', as
   await withResponsesCLI(async ({ requests, run }) => {
     const append = 'Explicit instructions still apply in bare mode.'
     for (const args of [[], ['--bare', '--append-system-prompt', append]]) {
-      expect(await run(['--tools', 'Read', ...args])).toMatchObject({ code: 0, stdout: expect.stringContaining(fixtureReply) })
+      expect(await run(['--tools', 'Read', '--settings', '{"includeGitInstructions":false}', ...args])).toMatchObject({ code: 0, stdout: expect.stringContaining(fixtureReply) })
     }
     expect(requests).toHaveLength(2)
     const headings = (body: RequestBody) => body.instructions.split('\n').filter(line => line.startsWith('# '))
     expect(headings(requests[0]!)).toEqual(expect.arrayContaining([
-      '# System', '# Doing tasks', '# Using your tools', '# Environment', '# Model profile: Sol',
+      '# System', '# Doing tasks', '# Using your tools', '# Environment', '# Working through a task',
     ]))
+    expect(requests[0]!.instructions).toContain('move from diagnosis to action')
     expect(headings(requests[1]!)).toEqual([])
     expect(requests[1]!.instructions).toStartWith('You are xCode, an interactive AI coding CLI.\n\nCWD: ')
     expect(requests[1]!.instructions).toEndWith(`\n\n${append}`)
