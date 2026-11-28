@@ -547,6 +547,23 @@ function processHookJSONOutput({
     result.systemMessage = json.systemMessage
   }
 
+  // Skill hooks are a veto, not a way to approve or rewrite commands. Accept
+  // the PreToolUse envelope so one policy script can guard both events.
+  if (hookEvent === 'PreSkillShellCommand') {
+    const specific = json.hookSpecificOutput
+    const permission = specific?.hookEventName === 'PreSkillShellCommand' ||
+      specific?.hookEventName === 'PreToolUse' ? specific : undefined
+    if (json.decision === 'block' || permission?.updatedInput !== undefined ||
+        (permission?.permissionDecision && permission.permissionDecision !== 'allow')) {
+      result.permissionBehavior = 'deny'
+      result.blockingError = {
+        blockingError: permission?.permissionDecisionReason || json.reason || 'Blocked by hook',
+        command,
+      }
+    }
+    return result
+  }
+
   // Handle PreToolUse specific
   if (
     json.hookSpecificOutput?.hookEventName === 'PreToolUse' &&
@@ -789,7 +806,8 @@ async function execCommandHook(
   // SHELL_PREFIX).
   const shellType = hook.shell ?? DEFAULT_HOOK_SHELL
 
-  const isPowerShell = shellType === 'powershell'
+  const isExecForm = hook.args !== undefined
+  const isPowerShell = !isExecForm && shellType === 'powershell'
 
   // --
   // Windows bash path: hooks run via Git Bash (Cygwin), NOT cmd.exe.
@@ -806,7 +824,7 @@ async function execCommandHook(
   // PowerShell expects Windows paths on Windows (and native paths on
   // Unix where pwsh is also available).
   const toHookPath =
-    isWindows && !isPowerShell
+    isWindows && !isPowerShell && !isExecForm
       ? (p: string) => windowsPathToPosixPath(p)
       : (p: string) => p
 
@@ -859,7 +877,7 @@ async function execCommandHook(
   // On Windows (bash only), auto-prepend `bash` for .sh scripts so they
   // execute instead of opening in the default file handler. PowerShell
   // runs .ps1 files natively — no prepend needed.
-  if (isWindows && !isPowerShell && command.trim().match(/\.sh(\s|$|")/)) {
+  if (!isExecForm && isWindows && !isPowerShell && command.trim().match(/\.sh(\s|$|")/)) {
     if (!command.trim().startsWith('bash ')) {
       command = `bash ${command}`
     }
@@ -870,7 +888,7 @@ async function execCommandHook(
   // PowerShell — see design §8.1. For now PS hooks ignore the prefix;
   // a CLAUDE_CODE_PS_SHELL_PREFIX (or shell-aware prefix) is a follow-up.
   const finalCommand =
-    !isPowerShell && process.env.CLAUDE_CODE_SHELL_PREFIX
+    !isExecForm && !isPowerShell && process.env.CLAUDE_CODE_SHELL_PREFIX
       ? formatShellPrefixCommand(process.env.CLAUDE_CODE_SHELL_PREFIX, command)
       : command
 
@@ -955,7 +973,17 @@ async function execCommandHook(
   // startup, which will exit first. Relaxing that is phase 1 of the
   // design's implementation order (separate PR).
   let child: ChildProcessWithoutNullStreams
-  if (shellType === 'powershell') {
+  if (isExecForm) {
+    const expandHookPath = (arg: string) => arg.replace(
+      /\$\{(CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_ROOT|CLAUDE_PLUGIN_DATA)\}/g,
+      (original, name: string) => envVars[name] ?? original,
+    )
+    child = spawn(expandHookPath(finalCommand), hook.args!.map(expandHookPath), {
+      cwd: safeCwd,
+      env: envVars,
+      windowsHide: true,
+    })
+  } else if (shellType === 'powershell') {
     const pwshPath = await getCachedPowerShellPath()
     if (!pwshPath) {
       throw new Error(
@@ -1393,6 +1421,7 @@ async function prepareIfConditionMatcher(
 ): Promise<IfConditionMatcher | undefined> {
   if (
     hookInput.hook_event_name !== 'PreToolUse' &&
+    hookInput.hook_event_name !== 'PreSkillShellCommand' &&
     hookInput.hook_event_name !== 'PostToolUse' &&
     hookInput.hook_event_name !== 'PostToolUseFailure' &&
     hookInput.hook_event_name !== 'PermissionRequest'
@@ -1615,6 +1644,7 @@ export async function getMatchingHooks(
     let matchQuery: string | undefined = undefined
     switch (hookInput.hook_event_name) {
       case 'PreToolUse':
+      case 'PreSkillShellCommand':
       case 'PostToolUse':
       case 'PostToolUseFailure':
       case 'PermissionRequest':
@@ -1748,7 +1778,8 @@ export async function getMatchingHooks(
           .map(m => [
             hookDedupKey(
               m,
-              `${m.hook.shell ?? DEFAULT_HOOK_SHELL}\0${m.hook.command}\0${getIfCondition(m.hook)}`,
+              jsonStringify([m.hook.args ? 'exec' : (m.hook.shell ?? DEFAULT_HOOK_SHELL),
+                m.hook.command, m.hook.args, getIfCondition(m.hook), m.hook.onFailure]),
             ),
             m,
           ]),
@@ -1868,7 +1899,8 @@ export async function getMatchingHooks(
       { level: 'verbose' },
     )
     return filteredHooks
-  } catch {
+  } catch (error) {
+    if (hookEvent === 'PreSkillShellCommand') throw error
     return []
   }
 }
@@ -2144,6 +2176,14 @@ async function* executeHooks({
     { hook, pluginRoot, pluginId, skillRoot },
     hookIndex,
   ): AsyncGenerator<HookResult> {
+    if (hookEvent === 'PreSkillShellCommand' && (hook.type === 'prompt' || hook.type === 'agent')) {
+      yield {
+        blockingError: { blockingError: `Unsupported ${hook.type} hook for inline shell`, command: getHookDisplayText(hook) },
+        outcome: 'blocking',
+        hook,
+      }
+      return
+    }
     if (hook.type === 'callback') {
       const callbackTimeoutMs = hook.timeout ? hook.timeout * 1000 : timeoutMs
       const { signal: abortSignal, cleanup } = createCombinedAbortSignal(
@@ -2496,6 +2536,17 @@ async function* executeHooks({
         return
       }
 
+      // A blocking exit is authoritative for skill hooks, even when the
+      // process also prints JSON or malformed output.
+      if (hookEvent === 'PreSkillShellCommand' && result.status === 2) {
+        yield {
+          blockingError: { blockingError: result.stderr || 'Blocked by hook', command: hookCommand },
+          outcome: 'blocking',
+          hook,
+        }
+        return
+      }
+
       // Try JSON parsing first
       const { json, plainText, validationError } = parseHookOutput(
         result.stdout,
@@ -2743,6 +2794,17 @@ async function* executeHooks({
   // Run all hooks in parallel and wait for all to complete
   for await (const result of all(hookPromises)) {
     outcomes[result.outcome]++
+
+    if (hookEvent === 'PreSkillShellCommand' &&
+      (result.outcome === 'non_blocking_error' || result.outcome === 'cancelled') &&
+      'onFailure' in result.hook && result.hook.onFailure === 'block') {
+      yield {
+        blockingError: {
+          blockingError: 'Inline shell hook failed or timed out',
+          command: getHookDisplayText(result.hook),
+        },
+      }
+    }
 
     // Check for preventContinuation early
     if (result.preventContinuation) {
@@ -4351,6 +4413,49 @@ export async function executePostToolBatchHooks(
     },
     timeoutMs,
   })
+}
+
+export async function runPreSkillShellCommandHooks(
+  tool: Tools[number],
+  command: string,
+  commandName: string,
+  commandSource: string,
+  context: ToolUseContext,
+): Promise<{ blocked?: string; stop?: string }> {
+  const appState = context.getAppState()
+  if (!hasHookForEvent('PreSkillShellCommand', appState, context.agentId ?? getSessionId())) {
+    return {}
+  }
+  const toolUseID = randomUUID()
+  const signal = context.abortController.signal
+  const verdict: { blocked?: string; stop?: string } = {}
+  for await (const result of executeHooks({
+    hookInput: {
+      ...createBaseHookInput(appState.toolPermissionContext.mode, undefined, context),
+      hook_event_name: 'PreSkillShellCommand',
+      tool_name: tool.name,
+      tool_input: { command },
+      tool_use_id: toolUseID,
+      command_name: commandName,
+      command_source: commandSource,
+      invoked_by: context.skillInvokedBy ?? 'other',
+    },
+    toolUseID,
+    matchQuery: tool.name,
+    signal,
+    // The skill can inject either shell even when that tool isn't exposed to
+    // the model. Its own permission matcher still evaluates `if` patterns.
+    toolUseContext: { ...context, options: { ...context.options, tools: [tool] } },
+  })) {
+    if (result.preventContinuation) {
+      verdict.stop ??= (result.stopReason || 'Stopped by hook').slice(0, 2000)
+    }
+    if (result.blockingError) {
+      verdict.blocked ??= result.blockingError.blockingError.trim().slice(0, 2000) || 'Blocked by hook'
+    }
+  }
+  signal.throwIfAborted()
+  return verdict
 }
 
 export async function executeUserPromptExpansionHooks(

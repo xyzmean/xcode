@@ -9,15 +9,23 @@
 
 import type { PermissionUpdate } from './PermissionUpdateSchema.js'
 
-// Null-byte sentinel placeholders for wildcard pattern escaping — module-level
-// so the RegExp objects are compiled once instead of per permission check.
-const ESCAPED_STAR_PLACEHOLDER = '\x00ESCAPED_STAR\x00'
-const ESCAPED_BACKSLASH_PLACEHOLDER = '\x00ESCAPED_BACKSLASH\x00'
-const ESCAPED_STAR_PLACEHOLDER_RE = new RegExp(ESCAPED_STAR_PLACEHOLDER, 'g')
-const ESCAPED_BACKSLASH_PLACEHOLDER_RE = new RegExp(
-  ESCAPED_BACKSLASH_PLACEHOLDER,
-  'g',
-)
+// Match the previous non-Unicode RegExp /i semantics, including its treatment
+// of UTF-16 code units and the non-ASCII-to-ASCII folding exception.
+function foldCase(value: string): string {
+  if (/^[\x00-\x7f]*$/.test(value)) return value.toUpperCase()
+  const result: string[] = []
+  for (let i = 0; i < value.length; ++i) {
+    const char = value[i]!
+    const upper = char.toUpperCase()
+    result.push(
+      upper.length !== 1 ||
+        (char.charCodeAt(0) >= 128 && upper.charCodeAt(0) < 128)
+        ? char
+        : upper,
+    )
+  }
+  return result.join('')
+}
 
 /**
  * Parsed permission rule discriminated union.
@@ -92,65 +100,54 @@ export function matchWildcardPattern(
   command: string,
   caseInsensitive = false,
 ): boolean {
-  // Trim leading/trailing whitespace from pattern
-  const trimmedPattern = pattern.trim()
-
-  // Process the pattern to handle escape sequences: \* and \\
-  let processed = ''
-  let i = 0
-
-  while (i < trimmedPattern.length) {
-    const char = trimmedPattern[i]
-
-    // Handle escape sequences
-    if (char === '\\' && i + 1 < trimmedPattern.length) {
-      const nextChar = trimmedPattern[i + 1]
-      if (nextChar === '*') {
-        // \* -> literal asterisk placeholder
-        processed += ESCAPED_STAR_PLACEHOLDER
-        i += 2
-        continue
-      } else if (nextChar === '\\') {
-        // \\ -> literal backslash placeholder
-        processed += ESCAPED_BACKSLASH_PLACEHOLDER
-        i += 2
-        continue
-      }
+  const trimmed = pattern.trim()
+  const segments: string[] = []
+  let literal = ''
+  for (let i = 0; i < trimmed.length; i++) {
+    const char = trimmed[i]!
+    const next = trimmed[i + 1]
+    if (char === '\\' && (next === '*' || next === '\\')) {
+      literal += next
+      i++
+    } else if (char === '*') {
+      segments.push(caseInsensitive ? foldCase(literal) : literal)
+      literal = ''
+    } else {
+      literal += char
     }
+  }
+  segments.push(caseInsensitive ? foldCase(literal) : literal)
 
-    processed += char
-    i++
+  const value = caseInsensitive ? foldCase(command) : command
+  const prefix = segments[0]!
+  if (segments.length === 1) return value === prefix
+  const suffix = segments[segments.length - 1]!
+  // Preserve prefix-rule behavior for a single trailing space + wildcard.
+  if (
+    segments.length === 2 &&
+    suffix === '' &&
+    prefix.endsWith(' ') &&
+    value === prefix.slice(0, -1)
+  ) {
+    return true
   }
 
-  // Escape regex special characters except *
-  const escaped = processed.replace(/[.+?^${}()|[\]\\'"]/g, '\\$&')
-
-  // Convert unescaped * to .* for wildcard matching
-  const withWildcards = escaped.replace(/\*/g, '.*')
-
-  // Convert placeholders back to escaped regex literals
-  let regexPattern = withWildcards
-    .replace(ESCAPED_STAR_PLACEHOLDER_RE, '\\*')
-    .replace(ESCAPED_BACKSLASH_PLACEHOLDER_RE, '\\\\')
-
-  // When a pattern ends with ' *' (space + unescaped wildcard) AND the trailing
-  // wildcard is the ONLY unescaped wildcard, make the trailing space-and-args
-  // optional so 'git *' matches both 'git add' and bare 'git'.
-  // This aligns wildcard matching with prefix rule semantics (git:*).
-  // Multi-wildcard patterns like '* run *' are excluded — making the last
-  // wildcard optional would incorrectly match 'npm run' (no trailing arg).
-  const unescapedStarCount = (processed.match(/\*/g) || []).length
-  if (regexPattern.endsWith(' .*') && unescapedStarCount === 1) {
-    regexPattern = regexPattern.slice(0, -3) + '( .*)?'
+  const end = value.length - suffix.length
+  if (prefix.length > end || !value.startsWith(prefix) || !value.endsWith(suffix)) {
+    return false
   }
 
-  // Create regex that matches the entire string.
-  // The 's' (dotAll) flag makes '.' match newlines, so wildcards match
-  // commands containing embedded newlines (e.g. heredoc content after splitCommand_DEPRECATED).
-  const flags = 's' + (caseInsensitive ? 'i' : '')
-  const regex = new RegExp(`^${regexPattern}$`, flags)
-
-  return regex.test(command)
+  // Place each interior literal as early as possible, reserving the suffix.
+  // A later placement can't help the next segment, so no backtracking is needed.
+  let position = prefix.length
+  for (let i = 1; i < segments.length - 1; i++) {
+    const segment = segments[i]!
+    if (segment === '') continue
+    const match = value.indexOf(segment, position)
+    if (match === -1 || match + segment.length > end) return false
+    position = match + segment.length
+  }
+  return true
 }
 
 /**

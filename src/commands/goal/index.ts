@@ -1,5 +1,4 @@
 import type { Command } from '../../types/command.js'
-import { enqueue } from '../../utils/messageQueueManager.js'
 import {
   clearActiveGoal,
   getActiveGoalState,
@@ -74,13 +73,10 @@ const goal = {
         }
 
         setActiveGoal(trimmed, 'user')
-        enqueue({
-          value: `A session-scoped goal is now active with condition: "${trimmed}". Briefly acknowledge the goal, then immediately start (or continue) working toward it — treat the condition itself as your directive and do not pause to ask the user what to do. The stop check will keep you working until the condition holds. Once complete, include <!-- GOAL_COMPLETE --> in your final response (it auto-clears once met — do not tell the user to run \`/goal clear\` after success). If blocked on something only the user can resolve, call PauseGoal.`,
-          mode: 'prompt',
-        })
         return {
-          type: 'text' as const,
-          value: `Goal set: ${trimmed}`,
+          type: 'prompt' as const,
+          displayText: `Goal set: ${trimmed}`,
+          prompt: `Session goal: ${trimmed}\n\nStart working toward this goal now, within the current permissions. A separate check will decide whether the goal is met; report what you verified and the result. If progress requires input only the user can provide, call PauseGoal.`,
         }
       },
     }

@@ -1,5 +1,6 @@
 import type { UUID } from 'crypto'
 import type { FileHistorySnapshot } from 'src/utils/fileHistory.js'
+import type { ActiveGoalState } from 'src/utils/sessionGoal.js'
 import type { ContentReplacementRecord } from 'src/utils/toolResultStorage.js'
 import type { AgentId } from './ids.js'
 import type { Message } from './message.js'
@@ -49,6 +50,7 @@ export type LogOption = {
   prRepository?: string // Repository in "owner/repo" format
   mode?: 'coordinator' | 'normal' // Session mode for coordinator/normal detection
   worktreeSession?: PersistedWorktreeSession | null // Worktree state at session end (null = exited, undefined = never entered)
+  activeGoal?: ActiveGoalState | null
   contentReplacements?: ContentReplacementRecord[] // Replacement decisions for resume reconstruction
 }
 
@@ -312,6 +314,7 @@ export type Entry =
   | SpeculationAcceptMessage
   | ModeEntry
   | WorktreeStateEntry
+  | { type: 'active-goal'; sessionId: UUID; goal: ActiveGoalState | null }
   | ContentReplacementEntry
   | ContextCollapseCommitEntry
   | ContextCollapseSnapshotEntry

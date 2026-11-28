@@ -337,7 +337,7 @@ function getSessionSpecificGuidanceSection(
     : `the ${GLOB_TOOL_NAME} or ${GREP_TOOL_NAME}`
 
   const items = [
-    `When a session goal is active (via /goal or SetGoal), work toward it within the user's authorized scope. Include <!-- GOAL_COMPLETE --> in your final response only after verifying the condition. If available, use GetGoal to re-read the condition and PauseGoal only when genuinely blocked on user input.`,
+    `When a session goal is active (via /goal or SetGoal), work toward it within the user's authorized scope. Report concrete verification results so the separate goal check can judge whether the condition was met. If available, use GetGoal to re-read the condition and PauseGoal only when genuinely blocked on user input.`,
     hasAskUserQuestionTool
       ? `If you do not understand why the user has denied a tool call, use the ${ASK_USER_QUESTION_TOOL_NAME} to ask them.`
       : null,

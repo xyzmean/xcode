@@ -856,7 +856,7 @@ async function* streamOpenAIResponse(
       const reason = typeof details?.reason === 'string' ? details.reason : 'unknown'
       yield createAssistantAPIErrorMessage({
         content: `OpenAI response incomplete (${reason}). The model stopped before finishing; try again or reduce the request size.`,
-        apiError: 'unknown',
+        apiError: reason === 'max_output_tokens' ? 'max_output_tokens' : 'unknown',
         error: 'unknown',
       })
       return

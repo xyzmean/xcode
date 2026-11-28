@@ -1,4 +1,8 @@
+import { getSessionId } from '../bootstrap/state.js'
+import { recordActiveGoal } from './sessionStorage.js'
+
 const MAX_GOAL_CONTINUATIONS = 12
+const CONTINUATION_LIMIT_REASON = 'Automatic continuation limit reached. Send a message to continue.'
 export const MAX_GOAL_LENGTH = 500
 export const MAX_USER_GOAL_LENGTH = 4000
 
@@ -14,13 +18,15 @@ export type ActiveGoalState = {
 }
 
 let activeGoalState: ActiveGoalState | undefined
+let goalSessionId: ReturnType<typeof getSessionId> | undefined
 
 export function getActiveGoalState(): ActiveGoalState | undefined {
+  if (goalSessionId !== getSessionId()) activeGoalState = undefined
   return activeGoalState
 }
 
 export function getActiveGoal(): string | null {
-  return activeGoalState?.condition ?? null
+  return getActiveGoalState()?.condition ?? null
 }
 
 export function setActiveGoal(
@@ -29,61 +35,66 @@ export function setActiveGoal(
 ): void {
   const trimmed = condition.trim()
   if (!trimmed) {
-    activeGoalState = undefined
+    clearActiveGoal()
     return
   }
-  activeGoalState = {
-    condition: trimmed,
-    iterations: 0,
-    setAt: Date.now(),
-    origin,
-  }
+  updateGoalState({ condition: trimmed, iterations: 0, setAt: Date.now(), origin })
+}
+
+export function restoreActiveGoal(goal: ActiveGoalState | null): void {
+  goalSessionId = getSessionId()
+  activeGoalState = goal &&
+    typeof goal.condition === 'string' && goal.condition.trim() &&
+    goal.condition.length <= MAX_USER_GOAL_LENGTH &&
+    Number.isSafeInteger(goal.iterations) && goal.iterations >= 0 &&
+    Number.isFinite(goal.setAt) &&
+    (goal.origin === 'user' || goal.origin === 'model') &&
+    (goal.lastReason === undefined || typeof goal.lastReason === 'string') &&
+    (goal.paused === undefined || typeof goal.paused?.reason === 'string')
+    ? goal
+    : undefined
+}
+
+function updateGoalState(goal: ActiveGoalState | null): void {
+  goalSessionId = getSessionId()
+  activeGoalState = goal ?? undefined
+  recordActiveGoal(goal)
 }
 
 export function clearActiveGoal(): string | null {
-  const prev = activeGoalState?.condition ?? null
-  activeGoalState = undefined
+  const prev = getActiveGoal()
+  if (prev !== null) updateGoalState(null)
   return prev
 }
 
 export function pauseActiveGoal(reason: string): boolean {
-  if (!activeGoalState || activeGoalState.paused) {
-    return false
-  }
-  activeGoalState = {
-    ...activeGoalState,
-    paused: { reason: reason.trim() },
-  }
+  const goal = getActiveGoalState()
+  if (!goal || goal.paused) return false
+  updateGoalState({ ...goal, paused: { reason: reason.trim() } })
   return true
 }
 
 export function resumeActiveGoal(): boolean {
-  if (!activeGoalState?.paused) {
-    return false
-  }
-  const { paused: _paused, ...rest } = activeGoalState
-  activeGoalState = rest
+  const goal = getActiveGoalState()
+  if (!goal?.paused) return false
+  const { paused: _paused, ...rest } = goal
+  updateGoalState({ ...rest, iterations: 0 })
   return true
 }
 
 export function setGoalLastReason(reason: string): void {
-  if (!activeGoalState) return
-  activeGoalState = {
-    ...activeGoalState,
-    lastReason: reason.trim(),
-  }
+  const goal = getActiveGoalState()
+  if (!goal) return
+  updateGoalState({ ...goal, lastReason: reason.trim() })
 }
 
 export function incrementGoalContinuation(): boolean {
-  if (!activeGoalState) return false
-  if (activeGoalState.paused) return false
-  if (activeGoalState.iterations >= MAX_GOAL_CONTINUATIONS) {
-    activeGoalState = undefined
+  const goal = getActiveGoalState()
+  if (!goal || goal.paused) return false
+  if (goal.iterations >= MAX_GOAL_CONTINUATIONS) {
+    pauseActiveGoal(CONTINUATION_LIMIT_REASON)
     return false
   }
-  activeGoalState = {
-    ...activeGoalState,
-    iterations: activeGoalState.iterations + 1,
-  }
+  updateGoalState({ ...goal, iterations: goal.iterations + 1 })
   return true
 }

@@ -134,6 +134,7 @@ import {
 import { markClaudeAiMcpConnected } from './claudeai.js'
 import { getAllMcpConfigs, isMcpServerDisabled } from './config.js'
 import { getMcpServerHeaders } from './headersHelper.js'
+import type { HttpV2Client } from './httpV2Client.js'
 import { SdkControlClientTransport } from './SdkControlTransport.js'
 import type {
   ConnectedMCPServer,
@@ -585,6 +586,9 @@ export function getServerCacheKey(
   return `${name}-${jsonStringify(serverRef)}`
 }
 
+// Capture the launcher opt-in before workspace settings can overlay process.env.
+const MCP_HTTP_V2_ENABLED = process.env.XCODE_MCP_HTTP_V2 === '1'
+
 /**
  * TODO (ollie): The memoization here increases complexity by a lot, and im not sure it really improves performance
  * Attempts to connect to a single MCP server
@@ -610,7 +614,8 @@ export const connectToServer = memoize(
       | { connect(t: Transport): Promise<void>; close(): Promise<void> }
       | undefined
     try {
-      let transport
+      let transport: Transport | undefined
+      let httpV2: { url: URL; requestInit?: RequestInit } | undefined
 
       // If we have the session ingress JWT, we will connect via the session ingress rather than
       // to remote MCP's directly.
@@ -858,11 +863,22 @@ export const connectToServer = memoize(
           })}`,
         )
 
-        transport = new StreamableHTTPClientTransport(
-          new URL(serverRef.url),
-          transportOptions,
-        )
-        logMCPDebug(name, `HTTP transport created successfully`)
+        const url = new URL(serverRef.url)
+        // Keep OAuth (including XAA) and session ingress on the existing v1
+        // path. V2 uses the same approved endpoint, headers and proxy, but
+        // does not initiate OAuth or retry via a second connection on a 401.
+        if (
+          MCP_HTTP_V2_ENABLED &&
+          !sessionIngressToken &&
+          !serverRef.oauth &&
+          !hasOAuthTokens &&
+          !hasMcpDiscoveryButNoToken(name, serverRef)
+        ) {
+          httpV2 = { url, requestInit: transportOptions.requestInit }
+        } else {
+          transport = new StreamableHTTPClientTransport(url, transportOptions)
+        }
+        logMCPDebug(name, `Selected HTTP transport (SDK ${httpV2 ? 'v2' : 'v1'})`)
       } else if (serverRef.type === 'sdk') {
         throw new Error('SDK servers should be handled in print.ts')
       } else if (serverRef.type === 'claudeai-proxy') {
@@ -982,15 +998,24 @@ export const connectToServer = memoize(
         }
       }
 
-      const client = new Client(
-        {
-          name: 'claude-code',
-          title: 'Claude Code',
-          version: MACRO.VERSION ?? 'unknown',
-          description: "Anthropic's agentic coding tool",
-          websiteUrl: PRODUCT_URL,
-        },
-        {
+      const clientInfo = {
+        name: 'claude-code',
+        title: 'Claude Code',
+        version: MACRO.VERSION ?? 'unknown',
+        description: "Anthropic's agentic coding tool",
+        websiteUrl: PRODUCT_URL,
+      }
+      let modernClient: HttpV2Client | undefined
+      if (httpV2) {
+        const { HttpV2Client } = await import('./httpV2Client.js')
+        modernClient = new HttpV2Client(clientInfo, httpV2.url, {
+          fetch: wrapFetchWithTimeout(createFetchWithInit()),
+          requestInit: httpV2.requestInit,
+        })
+      }
+      const client =
+        modernClient ??
+        new Client(clientInfo, {
           capabilities: {
             roots: {},
             // Empty object declares the capability. Sending {form:{},url:{}}
@@ -998,8 +1023,9 @@ export const connectToServer = memoize(
             // has zero fields and fails on unknown properties.
             elicitation: {},
           },
-        },
-      )
+        })
+      const closeConnectingTransport = () =>
+        modernClient?.close() ?? transport?.close()
 
       // Add debug logging for client events if available
       if (serverRef.type === 'http') {
@@ -1045,7 +1071,9 @@ export const connectToServer = memoize(
         }
       }
 
-      const connectPromise = client.connect(transport)
+      const connectPromise = modernClient
+        ? modernClient.connect()
+        : client.connect(transport!)
       const timeoutPromise = new Promise<never>((_, reject) => {
         const timeoutId = setTimeout(() => {
           const elapsed = Date.now() - connectStartTime
@@ -1056,7 +1084,7 @@ export const connectToServer = memoize(
           if (inProcessServer) {
             inProcessServer.close().catch(() => {})
           }
-          transport.close().catch(() => {})
+          closeConnectingTransport()?.catch(() => {})
           reject(
             new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
               `MCP server "${name}" connection timed out after ${getConnectionTimeoutMs()}ms`,
@@ -1147,7 +1175,7 @@ export const connectToServer = memoize(
         if (inProcessServer) {
           inProcessServer.close().catch(() => {})
         }
-        transport.close().catch(() => {})
+        closeConnectingTransport()?.catch(() => {})
         if (stderrOutput) {
           logMCPError(name, `Server stderr: ${stderrOutput}`)
         }
@@ -1155,6 +1183,7 @@ export const connectToServer = memoize(
       }
 
       const capabilities = client.getServerCapabilities()
+      const skillsClient = modernClient?.getSkillsClient()
       const serverVersion = client.getServerVersion()
       const rawInstructions = client.getInstructions()
       let instructions = rawInstructions
@@ -1596,6 +1625,7 @@ export const connectToServer = memoize(
         name,
         client,
         type: 'connected' as const,
+        ...(skillsClient && { skillsClient }),
         capabilities: capabilities ?? {},
         serverInfo: serverVersion,
         instructions,

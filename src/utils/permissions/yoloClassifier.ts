@@ -29,6 +29,7 @@ import { lazySchema } from '../lazySchema.js'
 import { extractTextContent } from '../messages.js'
 import { resolveAntModel } from '../model/antModels.js'
 import { getMainLoopModel } from '../model/model.js'
+import { getAPIProvider } from '../model/providers.js'
 import { getAutoModeConfig } from '../settings/settings.js'
 import { sideQuery } from '../sideQuery.js'
 import { jsonStringify } from '../slowOperations.js'
@@ -1018,11 +1019,12 @@ export async function classifyYoloAction(
 ): Promise<YoloClassifierResult> {
   const lookup = buildToolLookup(tools)
   const actionCompact = toCompact(action, lookup)
+  const isOpenAI = getAPIProvider() === 'openai'
   // '' = "no security relevance" (Tool.toAutoClassifierInput contract). Without
   // this guard the empty action block + cache_control below hits an API 400.
   if (actionCompact === '') {
     return {
-      shouldBlock: false,
+      shouldBlock: isOpenAI,
       reason: 'Tool declares no classifier-relevant input',
       model: getClassifierModel(),
     }
@@ -1108,7 +1110,7 @@ export async function classifyYoloAction(
   const model = getClassifierModel()
 
   // Dispatch to 2-stage XML classifier if enabled via GrowthBook
-  if (isTwoStageClassifierEnabled()) {
+  if (!isOpenAI && isTwoStageClassifierEnabled()) {
     return classifyYoloActionXml(
       prefixMessages,
       systemPrompt,
@@ -1142,7 +1144,7 @@ export async function classifyYoloAction(
         },
       ],
       skipSystemPromptPrefix: true,
-      temperature: 0,
+      ...(isOpenAI ? {} : { temperature: 0 }),
       thinking: disableThinking,
       messages: [
         ...prefixMessages,
@@ -1153,13 +1155,17 @@ export async function classifyYoloAction(
         type: 'tool' as const,
         name: YOLO_CLASSIFIER_TOOL_NAME,
       },
-      maxRetries: getDefaultMaxRetries(),
-      signal,
+      maxRetries: isOpenAI ? 0 : getDefaultMaxRetries(),
+      signal: isOpenAI
+        ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+        : signal,
       querySource: 'auto_mode' as const,
     }
     const result = await sideQuery(sideQueryOpts)
     void maybeDumpAutoMode(sideQueryOpts, result, start)
-    setLastClassifierRequests([sideQueryOpts])
+    if (process.env.USER_TYPE === 'ant') {
+      setLastClassifierRequests([sideQueryOpts])
+    }
     const durationMs = Date.now() - start
     const stage1RequestId = extractRequestId(result)
     const stage1MsgId = result.id
@@ -1272,16 +1278,17 @@ export async function classifyYoloAction(
     logForDebugging(`Auto mode classifier error: ${errorMessage(error)}`, {
       level: 'warn',
     })
-    const errorDumpPath =
-      (await dumpErrorPrompts(systemPrompt, userPrompt, error, {
-        mainLoopTokens,
-        classifierChars,
-        classifierTokensEst,
-        transcriptEntries: transcriptEntries.length,
-        messages: messages.length,
-        action: actionCompact,
-        model,
-      })) ?? undefined
+    const errorDumpPath = process.env.USER_TYPE === 'ant'
+      ? (await dumpErrorPrompts(systemPrompt, userPrompt, error, {
+          mainLoopTokens,
+          classifierChars,
+          classifierTokensEst,
+          transcriptEntries: transcriptEntries.length,
+          messages: messages.length,
+          action: actionCompact,
+          model,
+        })) ?? undefined
+      : undefined
     // No API usage on error — use classifierTokensEst / mainLoopTokens
     // for the ratio. Overflow errors are the critical divergence signal.
     logAutoModeOutcome(tooLong ? 'transcript_too_long' : 'error', model, {

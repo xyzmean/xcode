@@ -156,6 +156,8 @@ export type CompactProgressEvent =
   | { type: 'compact_end' }
 
 export type ToolUseContext = {
+  /** Origin for a skill expansion; absent for skills preloaded by other paths. */
+  skillInvokedBy?: 'user' | 'claude'
   options: {
     commands: Command[]
     debug: boolean

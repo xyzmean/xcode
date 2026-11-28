@@ -53,6 +53,9 @@ export function commandBelongsToServer(
   command: Command,
   serverName: string,
 ): boolean {
+  if (command.type === 'prompt' && command.mcpSkillServer !== undefined) {
+    return command.mcpSkillServer === serverName
+  }
   const normalized = normalizeNameForMCP(serverName)
   const name = command.name
   if (!name) return false

@@ -4,8 +4,8 @@ import { BashTool } from '../tools/BashTool/BashTool.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage, MalformedCommandError, ShellError } from './errors.js'
 import type { FrontmatterShell } from './frontmatterParser.js'
-import { createAssistantMessage } from './messages.js'
-import { hasPermissionsToUseTool } from './permissions/permissions.js'
+import { runPreSkillShellCommandHooks } from './hooks.js'
+import { checkToolPermissionsWithoutPrompt } from './permissions/permissions.js'
 import { processToolResultBlock } from './toolResultStorage.js'
 
 // Narrow structural slice both BashTool and PowerShellTool satisfy. We can't
@@ -71,9 +71,8 @@ export async function executeShellCommandsInPrompt(
   context: ToolUseContext,
   slashCommandName: string,
   shell?: FrontmatterShell,
+  commandSource = 'builtin',
 ): Promise<string> {
-  let result = text
-
   // Resolve the tool once. `shell === undefined` and `shell === 'bash'` both
   // hit BashTool. PowerShell only when the runtime gate allows — a skill
   // author's frontmatter choice doesn't override the user's opt-in/out.
@@ -86,60 +85,75 @@ export async function executeShellCommandsInPrompt(
   // skill content (265µs vs 2µs @ 17KB). 93% of skills have no !` at all,
   // so gate the expensive scan on a cheap substring check. BLOCK_PATTERN
   // (```!) doesn't require !` in the text, so it's always scanned.
-  const blockMatches = text.matchAll(BLOCK_PATTERN)
-  const inlineMatches = text.includes('!`') ? text.matchAll(INLINE_PATTERN) : []
+  const blocks = [...text.matchAll(BLOCK_PATTERN)]
+  const matches = [...blocks]
+  let blockIndex = 0
+  for (const inline of text.includes('!`') ? text.matchAll(INLINE_PATTERN) : []) {
+    while (blockIndex < blocks.length) {
+      const block = blocks[blockIndex]!
+      if (block.index + block[0].length > inline.index) break
+      blockIndex++
+    }
+    const block = blocks[blockIndex]
+    if (!block || inline.index + inline[0].length <= block.index) matches.push(inline)
+  }
+  matches.sort((a, b) => a.index - b.index)
 
-  await Promise.all(
-    [...blockMatches, ...inlineMatches].map(async match => {
-      const command = match[1]?.trim()
-      if (command) {
-        try {
-          // Check permissions before executing
-          const permissionResult = await hasPermissionsToUseTool(
-            shellTool,
-            { command },
-            context,
-            createAssistantMessage({ content: [] }),
-            '',
-          )
-
-          if (permissionResult.behavior !== 'allow') {
-            logForDebugging(
-              `Shell command permission check failed for command in ${slashCommandName}: ${command}. Error: ${permissionResult.message}`,
-            )
-            throw new MalformedCommandError(
-              `Shell command permission check failed for pattern "${match[0]}": ${permissionResult.message || 'Permission denied'}`,
-            )
-          }
-
-          const { data } = await shellTool.call({ command }, context)
-          // Reuse the same persistence flow as regular Bash tool calls
-          const toolResultBlock = await processToolResultBlock(
-            shellTool,
-            data,
-            randomUUID(),
-          )
-          // Extract the string content from the block
-          const output =
-            typeof toolResultBlock.content === 'string'
-              ? toolResultBlock.content
-              : formatBashOutput(data.stdout, data.stderr)
-          // Function replacer — String.replace interprets $$, $&, $`, $' in
-          // the replacement string even with a string search pattern. Shell
-          // output (especially PowerShell: $env:PATH, $$, $PSVersionTable)
-          // is arbitrary user data; a bare string arg would corrupt it.
-          result = result.replace(match[0], () => output)
-        } catch (e) {
-          if (e instanceof MalformedCommandError) {
-            throw e
-          }
-          formatBashError(e, match[0])
-        }
+  // Resolve permissions and all hook decisions before starting any command.
+  // A hook's continue:false aborts the entire expansion, not just one command.
+  const prepared = await Promise.all(matches.flatMap(match => {
+    const command = match[1]?.trim()
+    if (!command) return []
+    return [(async () => {
+      const decision = await checkToolPermissionsWithoutPrompt(shellTool, { command }, context)
+      if (decision.behavior !== 'allow') {
+        logForDebugging(`Shell command permission check failed in ${slashCommandName}: ${decision.message}`)
+        throw new MalformedCommandError(
+          `Shell command permission check failed for pattern "${match[0]}": ${decision.message || 'Permission denied'}`,
+        )
       }
-    }),
-  )
+      const approved = decision.updatedInput?.command
+      const actualCommand = typeof approved === 'string' ? approved : command
+      const verdict = await runPreSkillShellCommandHooks(
+        shellTool, actualCommand, slashCommandName.replace(/^\//, ''), commandSource, context,
+      )
+      return { match, command: actualCommand, verdict }
+    })()]
+  }))
+  const stop = prepared.find(item => item.verdict.stop)?.verdict.stop
+  if (stop) throw new MalformedCommandError(`Operation stopped by hook: ${stop}`)
+  context.abortController.signal.throwIfAborted()
 
-  return result
+  const replacements = await Promise.all(prepared.map(async ({ match, command, verdict }) => {
+    if (verdict.blocked) {
+      context.addNotification?.({
+        key: `inline-shell-blocked:${slashCommandName}:${match.index}`,
+        text: `Not run in ${slashCommandName}: ${verdict.blocked}`,
+        priority: 'immediate',
+      })
+      return `[not run: blocked by hook: ${verdict.blocked}]`
+    }
+    try {
+      const { data } = await shellTool.call({ command }, context)
+      const block = await processToolResultBlock(shellTool, data, randomUUID())
+      return typeof block.content === 'string'
+        ? block.content
+        : formatBashOutput(data.stdout, data.stderr)
+    } catch (error) {
+      formatBashError(error, match[0])
+    }
+  }))
+
+  // Use original offsets; identical matches and shell output that looks like
+  // another match must not change which span gets replaced.
+  const parts: string[] = []
+  let position = 0
+  prepared.forEach(({ match }, i) => {
+    parts.push(text.slice(position, match.index), replacements[i]!)
+    position = match.index + match[0].length
+  })
+  parts.push(text.slice(position))
+  return parts.join('')
 }
 
 function formatBashOutput(

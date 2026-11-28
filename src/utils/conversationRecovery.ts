@@ -464,6 +464,7 @@ export async function loadConversationForResume(
   contentReplacements?: ContentReplacementRecord[]
   contextCollapseCommits?: ContextCollapseCommitEntry[]
   contextCollapseSnapshot?: ContextCollapseSnapshotEntry
+  activeGoal?: LogOption['activeGoal']
   sessionId: UUID | undefined
   // Session metadata for restoring agent context
   agentName?: string
@@ -575,6 +576,7 @@ export async function loadConversationForResume(
       contentReplacements: log?.contentReplacements,
       contextCollapseCommits: log?.contextCollapseCommits,
       contextCollapseSnapshot: log?.contextCollapseSnapshot,
+      activeGoal: log?.activeGoal,
       sessionId,
       // Include session metadata for restoring agent context on resume
       agentName: log?.agentName,

@@ -1,4 +1,5 @@
-import { mkdir, readdir, readFile, unlink, writeFile } from 'fs/promises'
+import { randomUUID } from 'crypto'
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { z } from 'zod/v4'
 import { getIsNonInteractiveSession, getSessionId } from '../bootstrap/state.js'
@@ -122,12 +123,23 @@ async function readHighWaterMark(taskListId: string): Promise<number> {
   }
 }
 
+async function writeTaskFile(path: string, contents: string): Promise<void> {
+  // Readers do not take the write lock. Swap in the complete file instead
+  // of exposing a partial JSON document or high-water mark while writing.
+  const temporary = `${path}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, contents, { flag: 'wx', mode: 0o600 })
+    await rename(temporary, path)
+  } finally {
+    await unlink(temporary).catch(() => {})
+  }
+}
+
 async function writeHighWaterMark(
   taskListId: string,
   value: number,
 ): Promise<void> {
-  const path = getHighWaterMarkPath(taskListId)
-  await writeFile(path, String(value))
+  await writeTaskFile(getHighWaterMarkPath(taskListId), String(value))
 }
 
 export function isTodoV2Enabled(): boolean {
@@ -297,7 +309,7 @@ export async function createTask(
     const id = String(highestId + 1)
     const task: Task = { id, ...taskData }
     const path = getTaskPath(taskListId, id)
-    await writeFile(path, jsonStringify(task, null, 2))
+    await writeTaskFile(path, jsonStringify(task, null, 2))
     notifyTasksUpdated()
     return id
   } finally {
@@ -349,8 +361,8 @@ export async function getTask(
   }
 }
 
-// Internal: no lock. Callers already holding a lock on taskPath must use this
-// to avoid deadlock (claimTask, deleteTask cascade, etc.).
+// Internal: callers must hold the task-list lock. Taking it again would
+// deadlock claim, dependency changes, and deletion cascades.
 async function updateTaskUnsafe(
   taskListId: string,
   taskId: string,
@@ -362,7 +374,7 @@ async function updateTaskUnsafe(
   }
   const updated: Task = { ...existing, ...updates, id: taskId }
   const path = getTaskPath(taskListId, taskId)
-  await writeFile(path, jsonStringify(updated, null, 2))
+  await writeTaskFile(path, jsonStringify(updated, null, 2))
   notifyTasksUpdated()
   return updated
 }
@@ -372,69 +384,37 @@ export async function updateTask(
   taskId: string,
   updates: Partial<Omit<Task, 'id'>>,
 ): Promise<Task | null> {
-  const path = getTaskPath(taskListId, taskId)
-
-  // Check existence before locking — proper-lockfile throws if the
-  // target file doesn't exist, and we want a clean null result.
-  const taskBeforeLock = await getTask(taskListId, taskId)
-  if (!taskBeforeLock) {
-    return null
-  }
-
-  let release: (() => Promise<void>) | undefined
-  try {
-    release = await lockfile.lock(path, LOCK_OPTIONS)
-    return await updateTaskUnsafe(taskListId, taskId, updates)
-  } finally {
-    await release?.()
-  }
+  return withTaskListLock(taskListId, () =>
+    updateTaskUnsafe(taskListId, taskId, updates),
+  )
 }
 
 export async function deleteTask(
   taskListId: string,
   taskId: string,
 ): Promise<boolean> {
-  const path = getTaskPath(taskListId, taskId)
-
   try {
-    // Update high water mark before deleting to prevent ID reuse
-    const numericId = parseInt(taskId, 10)
-    if (!isNaN(numericId)) {
-      const currentMark = await readHighWaterMark(taskListId)
-      if (numericId > currentMark) {
+    return await withTaskListLock(taskListId, async () => {
+      const path = getTaskPath(taskListId, taskId)
+      await stat(path) // Also allow deletion of malformed task files.
+      // Preserve the ID before deleting. The same lock covers allocation,
+      // so two deletions cannot overwrite a larger high-water mark.
+      const numericId = parseInt(taskId, 10)
+      if (!isNaN(numericId) && numericId > await readHighWaterMark(taskListId)) {
         await writeHighWaterMark(taskListId, numericId)
       }
-    }
-
-    // Delete the task file
-    try {
       await unlink(path)
-    } catch (e) {
-      const code = getErrnoCode(e)
-      if (code === 'ENOENT') {
-        return false
-      }
-      throw e
-    }
 
-    // Remove references to this task from other tasks
-    const allTasks = await listTasks(taskListId)
-    for (const task of allTasks) {
-      const newBlocks = task.blocks.filter(id => id !== taskId)
-      const newBlockedBy = task.blockedBy.filter(id => id !== taskId)
-      if (
-        newBlocks.length !== task.blocks.length ||
-        newBlockedBy.length !== task.blockedBy.length
-      ) {
-        await updateTask(taskListId, task.id, {
-          blocks: newBlocks,
-          blockedBy: newBlockedBy,
-        })
+      for (const task of await listTasks(taskListId)) {
+        const blocks = task.blocks.filter(id => id !== taskId)
+        const blockedBy = task.blockedBy.filter(id => id !== taskId)
+        if (blocks.length !== task.blocks.length || blockedBy.length !== task.blockedBy.length) {
+          await updateTaskUnsafe(taskListId, task.id, { blocks, blockedBy })
+        }
       }
-    }
-
-    notifyTasksUpdated()
-    return true
+      notifyTasksUpdated()
+      return true
+    })
   } catch {
     return false
   }
@@ -460,29 +440,24 @@ export async function blockTask(
   fromTaskId: string,
   toTaskId: string,
 ): Promise<boolean> {
-  const [fromTask, toTask] = await Promise.all([
-    getTask(taskListId, fromTaskId),
-    getTask(taskListId, toTaskId),
-  ])
-  if (!fromTask || !toTask) {
-    return false
-  }
-
-  // Update source task: A blocks B
-  if (!fromTask.blocks.includes(toTaskId)) {
-    await updateTask(taskListId, fromTaskId, {
-      blocks: [...fromTask.blocks, toTaskId],
-    })
-  }
-
-  // Update target task: B is blockedBy A
-  if (!toTask.blockedBy.includes(fromTaskId)) {
-    await updateTask(taskListId, toTaskId, {
-      blockedBy: [...toTask.blockedBy, fromTaskId],
-    })
-  }
-
-  return true
+  return withTaskListLock(taskListId, async () => {
+    const [fromTask, toTask] = await Promise.all([
+      getTask(taskListId, fromTaskId),
+      getTask(taskListId, toTaskId),
+    ])
+    if (!fromTask || !toTask) return false
+    if (!fromTask.blocks.includes(toTaskId)) {
+      await updateTaskUnsafe(taskListId, fromTaskId, {
+        blocks: [...fromTask.blocks, toTaskId],
+      })
+    }
+    if (!toTask.blockedBy.includes(fromTaskId)) {
+      await updateTaskUnsafe(taskListId, toTaskId, {
+        blockedBy: [...toTask.blockedBy, fromTaskId],
+      })
+    }
+    return true
+  })
 }
 
 export type ClaimTaskResult = {
@@ -522,6 +497,16 @@ async function ensureTaskListLockFile(taskListId: string): Promise<string> {
   return lockPath
 }
 
+async function withTaskListLock<T>(taskListId: string, operation: () => Promise<T>): Promise<T> {
+  const lockPath = await ensureTaskListLockFile(taskListId)
+  const release = await lockfile.lock(lockPath, LOCK_OPTIONS)
+  try {
+    return await operation()
+  } finally {
+    await release()
+  }
+}
+
 export type ClaimTaskOptions = {
   /**
    * If true, checks whether the agent is already busy (owns other open tasks)
@@ -544,90 +529,15 @@ export async function claimTask(
   claimantAgentId: string,
   options: ClaimTaskOptions = {},
 ): Promise<ClaimTaskResult> {
-  const taskPath = getTaskPath(taskListId, taskId)
-
-  // Check existence before locking — proper-lockfile.lock throws if the
-  // target file doesn't exist, and we want a clean task_not_found result.
-  const taskBeforeLock = await getTask(taskListId, taskId)
-  if (!taskBeforeLock) {
+  if (!await getTask(taskListId, taskId)) {
     return { success: false, reason: 'task_not_found' }
   }
-
-  // If we need to check agent busy status, use task-list-level lock
-  // to prevent TOCTOU race conditions
-  if (options.checkAgentBusy) {
-    return claimTaskWithBusyCheck(taskListId, taskId, claimantAgentId)
-  }
-
-  // Otherwise, use task-level lock (original behavior)
-  let release: (() => Promise<void>) | undefined
-  try {
-    // Acquire exclusive lock on the task file
-    release = await lockfile.lock(taskPath, LOCK_OPTIONS)
-
-    // Read current task state
-    const task = await getTask(taskListId, taskId)
-    if (!task) {
-      return { success: false, reason: 'task_not_found' }
-    }
-
-    // Check if already claimed by another agent
-    if (task.owner && task.owner !== claimantAgentId) {
-      return { success: false, reason: 'already_claimed', task }
-    }
-
-    // Check if already resolved
-    if (task.status === 'completed') {
-      return { success: false, reason: 'already_resolved', task }
-    }
-
-    // Check for unresolved blockers (open or in_progress tasks block)
-    const allTasks = await listTasks(taskListId)
-    const unresolvedTaskIds = new Set(
-      allTasks.filter(t => t.status !== 'completed').map(t => t.id),
-    )
-    const blockedByTasks = task.blockedBy.filter(id =>
-      unresolvedTaskIds.has(id),
-    )
-    if (blockedByTasks.length > 0) {
-      return { success: false, reason: 'blocked', task, blockedByTasks }
-    }
-
-    // Claim the task (already holding taskPath lock — use unsafe variant)
-    const updated = await updateTaskUnsafe(taskListId, taskId, {
-      owner: claimantAgentId,
-    })
-    return { success: true, task: updated! }
-  } catch (error) {
-    logForDebugging(
-      `[Tasks] Failed to claim task ${taskId}: ${errorMessage(error)}`,
-    )
-    logError(error)
-    return { success: false, reason: 'task_not_found' }
-  } finally {
-    if (release) {
-      await release()
-    }
-  }
-}
-
-/**
- * Claims a task with an atomic check for agent busy status.
- * Uses a task-list-level lock to ensure the busy check and claim are atomic.
- */
-async function claimTaskWithBusyCheck(
-  taskListId: string,
-  taskId: string,
-  claimantAgentId: string,
-): Promise<ClaimTaskResult> {
   const lockPath = await ensureTaskListLockFile(taskListId)
-
   let release: (() => Promise<void>) | undefined
   try {
-    // Acquire exclusive lock on the task list
     release = await lockfile.lock(lockPath, LOCK_OPTIONS)
 
-    // Read all tasks to check agent status and task state atomically
+    // Re-read after locking; the task, owner, or dependencies may have changed.
     const allTasks = await listTasks(taskListId)
 
     // Find the task we want to claim
@@ -657,24 +567,16 @@ async function claimTaskWithBusyCheck(
       return { success: false, reason: 'blocked', task, blockedByTasks }
     }
 
-    // Check if agent is busy with other unresolved tasks
-    const agentOpenTasks = allTasks.filter(
-      t =>
-        t.status !== 'completed' &&
-        t.owner === claimantAgentId &&
-        t.id !== taskId,
-    )
-    if (agentOpenTasks.length > 0) {
-      return {
-        success: false,
-        reason: 'agent_busy',
-        task,
-        busyWithTasks: agentOpenTasks.map(t => t.id),
+    if (options.checkAgentBusy) {
+      const busyWithTasks = allTasks.flatMap(t =>
+        t.status !== 'completed' && t.owner === claimantAgentId && t.id !== taskId ? [t.id] : [],
+      )
+      if (busyWithTasks.length > 0) {
+        return { success: false, reason: 'agent_busy', task, busyWithTasks }
       }
     }
 
-    // Claim the task
-    const updated = await updateTask(taskListId, taskId, {
+    const updated = await updateTaskUnsafe(taskListId, taskId, {
       owner: claimantAgentId,
     })
     return { success: true, task: updated! }

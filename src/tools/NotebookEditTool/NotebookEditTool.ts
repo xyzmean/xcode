@@ -418,14 +418,24 @@ export const NotebookEditTool = buildTool({
       } else {
         // Find the specified cell
         const targetCell = notebook.cells[cellIndex]! // validateInput ensures cell_number is in bounds
-        targetCell.source = new_source
-        if (targetCell.cell_type === 'code') {
-          // Reset execution count and clear outputs since cell was modified
-          targetCell.execution_count = null
-          targetCell.outputs = []
+        if (cell_type === 'code' && targetCell.cell_type !== 'code') {
+          if (targetCell.attachments && Object.keys(targetCell.attachments).length > 0) {
+            throw new Error('Cannot convert a notebook cell with attachments to code.')
+          }
+          delete targetCell.attachments
         }
         if (cell_type && cell_type !== targetCell.cell_type) {
           targetCell.cell_type = cell_type
+        }
+        targetCell.source = new_source
+        if (targetCell.cell_type === 'code') {
+          // Code cells must have both fields, even when converted from Markdown.
+          targetCell.execution_count = null
+          targetCell.outputs = []
+        } else if (cell_type) {
+          // These fields are invalid on non-code cells.
+          delete targetCell.execution_count
+          delete targetCell.outputs
         }
       }
       // Write back to file

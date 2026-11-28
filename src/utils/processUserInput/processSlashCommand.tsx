@@ -704,6 +704,17 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
               };
             }
 
+            if (result.type === 'prompt') {
+              return {
+                messages: [userMessage, createCommandInputMessage(`<local-command-stdout>${result.displayText}</local-command-stdout>`), createUserMessage({
+                  content: prepareUserContent({ inputString: result.prompt, precedingInputBlocks: [...precedingInputBlocks, ...imageContentBlocks] }),
+                  isMeta: true
+                })],
+                shouldQuery: true,
+                command
+              };
+            }
+
             // Text result — use system message so it doesn't render as a user bubble
             return {
               messages: [userMessage, createCommandInputMessage(`<local-command-stdout>${result.value}</local-command-stdout>`)],
@@ -725,9 +736,9 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
           try {
             // Check if command should run as forked sub-agent
             if (command.context === 'fork') {
-              return await executeForkedSlashCommand(command, args, context, precedingInputBlocks, setToolJSX, canUseTool ?? hasPermissionsToUseTool);
+              return await executeForkedSlashCommand(command, args, {...context, skillInvokedBy: 'user'}, precedingInputBlocks, setToolJSX, canUseTool ?? hasPermissionsToUseTool);
             }
-            return await getMessagesForPromptSlashCommand(command, args, context, precedingInputBlocks, imageContentBlocks, uuid);
+            return await getMessagesForPromptSlashCommand(command, args, {...context, skillInvokedBy: 'user'}, precedingInputBlocks, imageContentBlocks, uuid);
           } catch (e) {
             // Handle abort errors specially to show proper "Interrupted" message
             if (e instanceof AbortError) {
@@ -822,7 +833,7 @@ export async function processPromptSlashCommand(commandName: string, args: strin
   if (command.type !== 'prompt') {
     throw new Error(`Unexpected ${command.type} command. Expected 'prompt' command. Use /${commandName} directly in the main conversation.`);
   }
-  return getMessagesForPromptSlashCommand(command, args, context, [], imageContentBlocks);
+  return getMessagesForPromptSlashCommand(command, args, {...context, skillInvokedBy: 'claude'}, [], imageContentBlocks);
 }
 async function getMessagesForPromptSlashCommand(command: CommandBase & PromptCommand, args: string, context: ToolUseContext, precedingInputBlocks: ContentBlockParam[] = [], imageContentBlocks: ContentBlockParam[] = [], uuid?: string): Promise<SlashCommandResult> {
   // In coordinator mode (main thread only), skip loading the full skill content
@@ -894,7 +905,9 @@ async function getMessagesForPromptSlashCommand(command: CommandBase & PromptCom
   // content itself from triggering discovery — it's meta-content, not user
   // intent, and a large SKILL.md (e.g. 110KB) would fire chunked AKI queries
   // adding seconds of latency to every skill invocation.
-  const attachmentMessages = await toArray(getAttachmentMessages(result.filter((block): block is TextBlockParam => block.type === 'text').map(block => block.text).join(' '), context, null, [],
+  // A remote skill's text is untrusted. It cannot cause implicit local file
+  // reads or MCP resource fetches via @-mentions during prompt expansion.
+  const attachmentMessages = command.loadedFrom === 'mcp' ? [] : await toArray(getAttachmentMessages(result.filter((block): block is TextBlockParam => block.type === 'text').map(block => block.text).join(' '), context, null, [],
   // queuedCommands - handled by query.ts for mid-turn attachments
   context.messages, 'repl_main_thread', {
     skipSkillDiscovery: true

@@ -1,3 +1,4 @@
+import type { SkillsClient } from '@modelcontextprotocol/client/ext/skills'
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import type {
   Resource,
@@ -179,6 +180,8 @@ export type McpJsonConfig = z.infer<ReturnType<typeof McpJsonConfigSchema>>
 // Server connection types
 export type ConnectedMCPServer = {
   client: Client
+  /** Verified SDK extension API on the same connection, when negotiated. */
+  skillsClient?: SkillsClient
   name: string
   type: 'connected'
   capabilities: ServerCapabilities

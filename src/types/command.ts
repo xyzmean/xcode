@@ -15,6 +15,7 @@ import type { PluginManifest } from './plugin.js'
 
 export type LocalCommandResult =
   | { type: 'text'; value: string }
+  | { type: 'prompt'; displayText: string; prompt: string }
   | {
       type: 'compact'
       compactionResult: CompactionResult
@@ -35,6 +36,8 @@ export type PromptCommand = {
     repository: string
   }
   disableNonInteractive?: boolean
+  /** Exact server identity for remote skills (not a normalized display label). */
+  mcpSkillServer?: string
   // Hooks to register when this skill is invoked
   hooks?: HooksSettings
   // Base directory for skill resources (used to set CLAUDE_PLUGIN_ROOT environment variable for skill hooks)

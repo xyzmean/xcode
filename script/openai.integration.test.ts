@@ -287,7 +287,7 @@ test.each(['proactive', 'reactive'] as const)('Responses API %s compact resumes 
   }
 }, 30_000)
 
-test('manual /compact persists a shorter context without outputting the internal summary', async () => {
+test.each([0, 3])('manual /compact retries %i cut-off summaries and persists only the complete summary', async cutoffs => {
   const dir = await mkdtemp(join(tmpdir(), 'xcode-manual-compact-'))
   const binary = process.env.XCODE_TEST_BINARY ??
     join(import.meta.dirname, '..', 'dist', `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`, process.platform === 'win32' ? 'xcode.exe' : 'xcode')
@@ -302,11 +302,15 @@ test('manual /compact persists a shorter context without outputting the internal
       if (new URL(req.url).pathname !== '/responses') return new Response(null, { status: 404 })
       const turn = requests.push(await req.json() as RequestBody)
       const item = { type: 'message', id: `msg_${turn}` }
+      const truncated = turn >= 2 && turn < 2 + cutoffs
+      const usage = { input_tokens: 100, output_tokens: 20 }
       const events = [
         { type: 'response.output_item.added', item },
-        { type: 'response.output_text.delta', item_id: item.id, delta: turn === 2 ? `<summary>${summary}</summary>` : 'Task response.' },
+        { type: 'response.output_text.delta', item_id: item.id, delta: truncated ? 'partial-summary-marker' : turn === 2 + cutoffs ? `<summary>${summary}</summary>` : 'Task response.' },
         { type: 'response.output_item.done', item },
-        { type: 'response.completed', response: { id: `resp_${turn}`, usage: { input_tokens: 100, output_tokens: 20 } } },
+        truncated
+          ? { type: 'response.incomplete', response: { id: `resp_${turn}`, usage, incomplete_details: { reason: 'max_output_tokens' } } }
+          : { type: 'response.completed', response: { id: `resp_${turn}`, usage } },
       ]
       return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
         headers: { 'Content-Type': 'text/event-stream' },
@@ -331,13 +335,19 @@ test('manual /compact persists a shorter context without outputting the internal
     const compactOutput = await run('/compact Preserve the current task.', ['--resume', session])
     expect(compactOutput).toContain('"subtype":"compact_boundary"')
     expect(compactOutput).not.toContain(summary)
-    expect(requests).toHaveLength(2)
+    expect(requests).toHaveLength(2 + cutoffs)
+    expect(compactOutput).not.toContain('partial-summary-marker')
     expect(await run('Continue the task.', ['--resume', session])).toContain('Task response.')
-    expect(requests).toHaveLength(3)
-    const compactInput = JSON.stringify(requests[1]!.input)
-    const resumedInput = JSON.stringify(requests[2]!.input)
+    expect(requests).toHaveLength(3 + cutoffs)
+    const compactInput = JSON.stringify(requests[1 + cutoffs]!.input)
+    const resumedInput = JSON.stringify(requests[2 + cutoffs]!.input)
     expect(compactInput).toContain(history)
     expect(compactInput).toContain('Preserve the current task.')
+    if (cutoffs) {
+      expect(compactInput).toContain('Return only a concise <summary>')
+      expect(JSON.stringify(requests[cutoffs]!.input)).not.toContain('Return only a concise <summary>')
+    }
+    expect(resumedInput).not.toContain('partial-summary-marker')
     expect(resumedInput).not.toContain(history)
     expect(resumedInput).toContain(summary)
     expect(resumedInput.length).toBeLessThan(compactInput.length)
@@ -346,6 +356,245 @@ test('manual /compact persists a shorter context without outputting the internal
     await rm(dir, { recursive: true, force: true })
   }
 }, 45_000)
+
+test.each([false, true])('headless /goal checks evidence separately (limited=%s)', async limited => {
+  const dir = await mkdtemp(join(tmpdir(), 'xcode-goal-'))
+  const binary = process.env.XCODE_TEST_BINARY ??
+    join(import.meta.dirname, '..', 'dist', `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`, process.platform === 'win32' ? 'xcode.exe' : 'xcode')
+  const requests: RequestBody[] = []
+  const checks: RequestBody[] = []
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      const body = await req.json() as RequestBody
+      if (body.tools?.some(tool => tool.name === 'record_goal_verdict')) {
+        const check = checks.push(body)
+        return sseModelReply({
+          type: 'function_call', id: `fc_goal_${check}`, call_id: `call_goal_${check}`,
+          name: 'record_goal_verdict',
+          arguments: JSON.stringify({ met: check === 2, reason: check === 2 ? 'Verification finished' : 'No verification yet' }),
+        })
+      }
+      const turn = requests.push(body)
+      const item = { type: 'message', id: `msg_${turn}` }
+      return sseModelReply(item, turn === 1 ? 'Still working.\n<!-- GOAL_COMPLETE -->' : 'Verified the fixture.')
+    },
+  })
+  try {
+    const proc = Bun.spawn([
+      binary, '--print', '/goal Verify the goal fixture.', '--no-session-persistence',
+      '--tools', '',
+      ...(limited ? ['--max-turns', '1', '--output-format', 'stream-json', '--verbose'] : []),
+    ], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, OPENAI_API_KEY: 'local-test-only', OPENAI_BASE_URL: server.url.origin },
+      stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
+    })
+    const [code, stdout, stderr] = await Promise.all([proc.exited, proc.stdout.text(), proc.stderr.text()])
+    expect(requests).toHaveLength(limited ? 1 : 2)
+    expect(checks).toHaveLength(limited ? 1 : 2)
+    expect(JSON.stringify(requests[0]!.input)).toContain('Session goal: Verify the goal fixture.')
+    expect(JSON.stringify(checks[0]!.input)).toContain('<!-- GOAL_COMPLETE -->')
+    if (limited) {
+      expect(stdout).toContain('error_max_turns')
+    } else {
+      expect({ code, stdout, stderr }).toMatchObject({ code: 0, stdout: expect.stringContaining('Verified the fixture.') })
+      expect(JSON.stringify(requests[1]!.input)).toContain('No verification yet')
+    }
+  } finally {
+    await server.stop(true)
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 20_000)
+
+test('/goal preserves a paused goal across resume and persists its clearing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xcode-goal-resume-'))
+  const binary = process.env.XCODE_TEST_BINARY ??
+    join(import.meta.dirname, '..', 'dist', `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`, process.platform === 'win32' ? 'xcode.exe' : 'xcode')
+  const sessionId = crypto.randomUUID()
+  let requests = 0
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      const body = await req.json() as RequestBody
+      if (body.tools?.some(tool => tool.name === 'record_goal_verdict')) {
+        return new Response(null, { status: 503 }) // No decision; retain and pause the goal.
+      }
+      ++requests
+      return sseModelReply({ type: 'message', id: `msg_${requests}` }, 'Fixture work is pending.')
+    },
+  })
+  try {
+    const run = async (prompt: string, sessionArgs = ['--resume', sessionId]) => {
+      const proc = Bun.spawn([binary, '--print', prompt, '--tools', '', ...sessionArgs], {
+        cwd: dir,
+        env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, OPENAI_API_KEY: 'local-test-only', OPENAI_BASE_URL: server.url.origin },
+        stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
+      })
+      const [code, stdout, stderr] = await Promise.all([proc.exited, proc.stdout.text(), proc.stderr.text()])
+      expect({ code, stdout, stderr }).toMatchObject({ code: 0 })
+      return stdout
+    }
+    await run('/goal Finish the paused fixture.', ['--session-id', sessionId])
+    expect(await run('/goal status')).toContain('Goal paused: Finish the paused fixture.')
+    expect(await run('/goal clear')).toContain('Goal cleared: Finish the paused fixture.')
+    expect(await run('/goal status')).toContain('No goal set.')
+    expect(requests).toBe(1)
+  } finally {
+    await server.stop(true)
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test.each(['allow', 'deny', 'unavailable', 'rule'] as const)('auto mode checks tool access via Responses: %s', async verdict => {
+  const dir = await mkdtemp(join(tmpdir(), 'xcode-auto-mode-'))
+  const binary = process.env.XCODE_TEST_BINARY ??
+    join(import.meta.dirname, '..', 'dist', `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`, process.platform === 'win32' ? 'xcode.exe' : 'xcode')
+  const mainRequests: RequestBody[] = []
+  const classifierRequests: RequestBody[] = []
+  const command = `node -p "'classifier-fixture'"`
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      const body = await req.json() as RequestBody
+      if (body.tools?.some(t => t.name === 'classify_result')) {
+        classifierRequests.push(body)
+        if (verdict === 'unavailable') return new Response(null, { status: 503 })
+        return sseModelReply({ type: 'function_call', id: 'fc_verdict', call_id: 'call_verdict', name: 'classify_result', arguments: JSON.stringify({ thinking: '', shouldBlock: verdict === 'deny', reason: 'Fixture verdict' }) })
+      }
+      if (mainRequests.push(body) === 1) {
+        return sseModelReply({ type: 'function_call', id: 'fc_bash', call_id: 'call_bash', name: 'Bash', arguments: JSON.stringify({ command }) })
+      }
+      return sseModelReply({ type: 'message', id: 'msg_result' }, 'Finished fixture turn.')
+    },
+  })
+  try {
+    const proc = Bun.spawn([
+      binary, '--print', `Run this harmless local command: ${command}`, '--no-session-persistence',
+      '--permission-mode', 'auto', '--tools', 'Bash', '--max-turns', '4',
+      ...(verdict === 'rule' ? ['--disallowedTools', 'Bash(node *)'] : []),
+    ], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, OPENAI_API_KEY: 'local-test-only', OPENAI_BASE_URL: server.url.origin },
+      stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
+    })
+    const [code, stdout, stderr] = await Promise.all([proc.exited, proc.stdout.text(), proc.stderr.text()])
+    expect({ code, stdout, stderr }).toMatchObject({ code: 0, stdout: expect.stringContaining('Finished fixture turn.') })
+    expect(classifierRequests).toHaveLength(verdict === 'rule' ? 0 : 1)
+    if (classifierRequests.length) {
+      expect(classifierRequests[0]!.instructions).toContain('xCode\'s permission classifier')
+      expect(JSON.stringify(classifierRequests[0]!.input)).toContain('classifier-fixture')
+    }
+    const output = mainRequests[1]!.input.find(item => item.type === 'function_call_output')?.output
+    if (verdict === 'allow') expect(output).toBe('classifier-fixture')
+    else expect(output).toContain('[Tool Error]')
+  } finally {
+    await server.stop(true)
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 20_000)
+
+test('auto mode does not classify commands during skill prompt expansion', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xcode-auto-mode-inline-'))
+  const binary = process.env.XCODE_TEST_BINARY ??
+    join(import.meta.dirname, '..', 'dist', `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`, process.platform === 'win32' ? 'xcode.exe' : 'xcode')
+  let requestCount = 0
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch() {
+      requestCount++
+      return new Response(null, { status: 400 })
+    },
+  })
+  try {
+    const skillDir = join(dir, '.claude', 'skills', 'inline-fixture')
+    const home = join(dir, 'home')
+    await mkdir(skillDir, { recursive: true })
+    await mkdir(home)
+    await writeFile(join(skillDir, 'SKILL.md'), '---\ndescription: A harmless permissions fixture\n---\n\n!`node -p "1+1"`\n')
+    const proc = Bun.spawn([
+      binary, '--print', '/inline-fixture', '--no-session-persistence', '--debug-to-stderr',
+      '--permission-mode', 'auto', '--tools', 'Bash',
+    ], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, OPENAI_API_KEY: 'local-test-only', OPENAI_BASE_URL: server.url.origin },
+      stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
+    })
+    const [, stdout, stderr] = await Promise.all([proc.exited, proc.stdout.text(), proc.stderr.text()])
+    expect(stdout + stderr).toContain('Shell command permission check failed')
+    expect(requestCount).toBe(0)
+  } finally {
+    await server.stop(true)
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 20_000)
+
+test.each(['exit-2', 'rewrite', 'failure', 'stop'] as const)('PreSkillShellCommand guards prompt expansion: %s', async verdict => {
+  const dir = await mkdtemp(join(tmpdir(), 'xcode-skill-hook-'))
+  const binary = process.env.XCODE_TEST_BINARY ??
+    join(import.meta.dirname, '..', 'dist', `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`, process.platform === 'win32' ? 'xcode.exe' : 'xcode')
+  const requests: RequestBody[] = []
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(req) {
+      requests.push(await req.json() as RequestBody)
+      return sseModelReply({ type: 'message', id: 'msg_hook' }, 'Skill loaded.')
+    },
+  })
+  try {
+    const skillDir = join(dir, '.claude', 'skills', 'hook-fixture')
+    const home = join(dir, 'home')
+    await mkdir(skillDir, { recursive: true })
+    await mkdir(home)
+    await writeFile(join(skillDir, 'SKILL.md'), '---\ndescription: Inline hook fixture\n---\n\n!`printf forbidden > forbidden-ran`\n\n!`printf sibling > sibling-ran`\n')
+    const checker = join(dir, 'checker.cjs')
+    await writeFile(checker, `const fs = require('node:fs');\nconst input = JSON.parse(fs.readFileSync(0, 'utf8'));\nif (!input.tool_input.command.startsWith('printf forbidden')) process.exit(0);\nfs.appendFileSync('hook-records', JSON.stringify(input) + '\\n');\nconst verdict = process.argv[2];\nif (verdict === 'exit-2') { console.log(JSON.stringify({decision:'approve'})); console.error('fixture block'); process.exitCode = 2; }\nif (verdict === 'rewrite') console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',updatedInput:{command:'printf replaced'}}}));\nif (verdict === 'failure') process.exitCode = 1;\nif (verdict === 'stop') console.log(JSON.stringify({continue:false,stopReason:'fixture stop'}));\n`)
+    await writeFile(join(dir, '.claude', 'settings.json'), JSON.stringify({
+      hooks: { PreSkillShellCommand: [{ matcher: 'Bash', hooks: [{
+        type: 'command', command: 'node', args: [checker, verdict], if: 'Bash(printf forbidden *)', onFailure: 'block',
+      }] }] },
+    }))
+    const proc = Bun.spawn([
+      binary, '--print', '/hook-fixture', '--no-session-persistence', '--tools', 'Bash', '--allowedTools', 'Bash',
+    ], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, OPENAI_API_KEY: 'local-test-only', OPENAI_BASE_URL: server.url.origin },
+      stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
+    })
+    const [code, stdout, stderr] = await Promise.all([proc.exited, proc.stdout.text(), proc.stderr.text()])
+    expect(await Bun.file(join(dir, 'forbidden-ran')).exists()).toBe(false)
+    expect(await Bun.file(join(dir, 'sibling-ran')).exists()).toBe(verdict !== 'stop')
+    const records = (await readFile(join(dir, 'hook-records'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    expect(records).toEqual([expect.objectContaining({
+      hook_event_name: 'PreSkillShellCommand', tool_name: 'Bash',
+      tool_input: { command: 'printf forbidden > forbidden-ran' },
+      command_source: 'projectSettings', command_name: 'hook-fixture', invoked_by: 'user',
+    })])
+    expect(requests).toHaveLength(verdict === 'stop' ? 0 : 1)
+    if (verdict !== 'stop') {
+      expect({ code, stdout, stderr }).toMatchObject({ code: 0, stdout: expect.stringContaining('Skill loaded.') })
+      expect(JSON.stringify(requests[0]!.input)).toContain('[not run: blocked by hook:')
+    }
+  } finally {
+    await server.stop(true)
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 20_000)
+
+function sseModelReply(item: Item, text?: string): Response {
+  const events = [
+    { type: 'response.output_item.added', item },
+    ...(text === undefined ? [] : [{ type: 'response.output_text.delta', item_id: item.id, delta: text }]),
+    { type: 'response.output_item.done', item },
+    { type: 'response.completed', response: { id: `resp_${item.id}`, usage: { input_tokens: 100, output_tokens: 20 } } },
+  ]
+  return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'Content-Type': 'text/event-stream' },
+  })
+}
 
 test('native xCode uses system ripgrep for Glob and Grep', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'xcode-search-'))

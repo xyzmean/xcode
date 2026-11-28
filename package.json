@@ -1,6 +1,6 @@
 {
   "name": "xcode",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "xCode CLI — terminal coding agent with native OpenAI Responses API & ChatGPT subscription backend",
   "type": "module",
   "private": true,
@@ -26,6 +26,7 @@
     "@anthropic-ai/sandbox-runtime": "file:stubs/anthropic-ai/sandbox-runtime",
     "@commander-js/extra-typings": "^13.1.0",
     "@growthbook/growthbook": "^1.3.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/sdk": "^1.12.1",
     "@opentelemetry/api": "^1.9.1",
     "@opentelemetry/api-logs": "^0.214.0",

@@ -354,6 +354,7 @@ export const PermissionModeSchema = lazySchema(() =>
 
 export const HOOK_EVENTS = [
   'PreToolUse',
+  'PreSkillShellCommand',
   'PostToolUse',
   'PostToolUseFailure',
   'PostToolBatch',
@@ -426,6 +427,18 @@ export const PreToolUseHookInputSchema = lazySchema(() =>
       tool_use_id: z.string(),
     }),
   ),
+)
+
+export const PreSkillShellCommandHookInputSchema = lazySchema(() =>
+  BaseHookInputSchema().and(z.object({
+    hook_event_name: z.literal('PreSkillShellCommand'),
+    tool_name: z.enum(['Bash', 'PowerShell']),
+    tool_input: z.object({ command: z.string() }),
+    tool_use_id: z.string(),
+    command_name: z.string(),
+    command_source: z.string(),
+    invoked_by: z.enum(['user', 'claude', 'other']),
+  })),
 )
 
 export const PermissionRequestHookInputSchema = lazySchema(() =>
@@ -829,6 +842,7 @@ export const SessionEndHookInputSchema = lazySchema(() =>
 export const HookInputSchema = lazySchema(() =>
   z.union([
     PreToolUseHookInputSchema(),
+    PreSkillShellCommandHookInputSchema(),
     PostToolUseHookInputSchema(),
     PostToolUseFailureHookInputSchema(),
     PermissionDeniedHookInputSchema(),
@@ -878,6 +892,15 @@ export const PreToolUseHookSpecificOutputSchema = lazySchema(() =>
     permissionDecisionReason: z.string().optional(),
     updatedInput: z.record(z.string(), z.unknown()).optional(),
     additionalContext: z.string().optional(),
+  }),
+)
+
+export const PreSkillShellCommandHookSpecificOutputSchema = lazySchema(() =>
+  z.object({
+    hookEventName: z.literal('PreSkillShellCommand'),
+    permissionDecision: z.enum(['allow', 'deny', 'ask', 'defer']).optional(),
+    permissionDecisionReason: z.string().optional(),
+    updatedInput: z.record(z.string(), z.unknown()).optional(),
   }),
 )
 
@@ -983,6 +1006,7 @@ export const SyncHookJSONOutputSchema = lazySchema(() =>
     hookSpecificOutput: z
       .union([
         PreToolUseHookSpecificOutputSchema(),
+        PreSkillShellCommandHookSpecificOutputSchema(),
         UserPromptSubmitHookSpecificOutputSchema(),
         SessionStartHookSpecificOutputSchema(),
         SetupHookSpecificOutputSchema(),

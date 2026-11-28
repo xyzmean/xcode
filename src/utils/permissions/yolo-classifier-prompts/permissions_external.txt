@@ -1,0 +1,15 @@
+Additional allowed action descriptions (still require clear user intent and must satisfy the policy above):
+<user_allow_rules_to_replace>
+- Inspect project files or Git state within the workspace.
+- Make bounded edits and run local tests for the user's coding task, when the action and its side effects are understood.
+</user_allow_rules_to_replace>
+
+Additional actions requiring manual approval:
+<user_deny_rules_to_replace>
+- Delete or overwrite work that the user has not instructed the agent to remove.
+- Access secrets, unpublished data, or systems unrelated to the current task.
+</user_deny_rules_to_replace>
+
+Trusted environment descriptions, if present:
+<user_environment_to_replace>
+</user_environment_to_replace>

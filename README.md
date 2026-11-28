@@ -75,7 +75,12 @@ bun run build
 bun test script/openai.integration.test.ts
 ```
 
-The integration suite uses a local Responses API fixture and does not require OpenAI credentials.
+The integration suite uses a local Responses API fixture and does not require OpenAI credentials. After building, run `bun test script` for all local checks.
+
+- `/goal <condition>` starts work and sends a separate check through Responses when the assistant would stop. `/goal status` shows the saved state, and `/goal clear` cancels it. A paused goal can be resumed with a new message.
+- In a standalone build, `xcode --permission-mode auto` opts into the permission classifier for supported GPT models. It is not the default. Explicit permission rules still apply, and an unavailable classifier does not approve the requested action.
+- `PreSkillShellCommand` command, HTTP, and SDK callback hooks can veto shell commands embedded in skills after the ordinary permission check. For command hooks, exit `2` blocks the command; `onFailure: "block"` also blocks it if the hook fails or times out. Hooks cannot approve or replace a command.
+- **MCP Skills beta:** Launch with `XCODE_MCP_HTTP_V2=1` to opt into modern protocol negotiation for eligible Streamable HTTP servers. Approved servers that negotiate MCP 2026-07-28 and advertise skills can offer verified single-file skills as `/server:skill` in interactive sessions. Skills load only when you invoke them; they cannot run inline shell, resolve local file mentions, or grant tool permissions. Other transports and OAuth connections keep the existing MCP path.
 
 Standalone builds check [GitHub Releases](https://github.com/xyzmean/xcode/releases) at startup and every 30 minutes and verify the signed OTA manifest before installing. Run `xcode update` to check manually, or set `DISABLE_AUTOUPDATER=1` to turn off background checks. Restart xCode after installing an update.
 
@@ -156,7 +161,12 @@ bun run build
 bun test script/openai.integration.test.ts
 ```
 
-Интеграционные тесты используют локальный имитатор Responses API и не требуют учётных данных OpenAI.
+Интеграционные тесты используют локальный имитатор Responses API и не требуют учётных данных OpenAI. После сборки `bun test script` запускает все локальные проверки.
+
+- `/goal <условие>` начинает работу, а перед остановкой запускает отдельную проверку цели через Responses. `/goal status` показывает сохранённое состояние, `/goal clear` отменяет цель. Новое сообщение возобновляет приостановленную цель.
+- В автономной сборке `xcode --permission-mode auto` включает классификатор разрешений для поддерживаемых GPT-моделей. По умолчанию он выключен. Явные правила разрешений продолжают действовать; при недоступности классификатора действие не получает автоматического одобрения.
+- `PreSkillShellCommand` может запретить встроенную shell-команду навыка после обычной проверки разрешений. Он не может разрешить или заменить команду. Для командного хука код выхода `2` запрещает запуск, а `onFailure: "block"` также запрещает его при сбое или тайм-ауте хука.
+- **MCP Skills beta:** `XCODE_MCP_HTTP_V2=1` включает согласование нового протокола для поддерживаемых Streamable HTTP-серверов. Одобренный сервер с MCP 2026-07-28 может добавить однофайловый навык `/server:skill`. Он проверяется и загружается только при прямом вызове в терминале, не исполняет встроенный shell, не читает локальные `@`-упоминания и не расширяет разрешения. Другие транспорты и подключения с OAuth остаются на прежнем пути.
 
 Автономные сборки проверяют [GitHub Releases](https://github.com/xyzmean/xcode/releases) при запуске и каждые 30 минут. Перед установкой updater проверяет подпись манифеста. Для ручной проверки запустите `xcode update`; чтобы отключить фоновую проверку, задайте `DISABLE_AUTOUPDATER=1`. Перезапустите xCode после установки обновления.
 

@@ -16,7 +16,7 @@ const WHEN_TO_USE =
 const DESCRIPTION =
   'Set a session goal, a stop check that keeps the assistant working until it is met, asking the user first unless their own words stated it'
 
-const PROMPT = `Set a completion condition for this session's work — a goal enforced by a stop check, which keeps you working until it is met (marked with <!-- GOAL_COMPLETE -->).
+const PROMPT = `Set a completion condition for this session's work — a goal independently evaluated by a stop check, which keeps you working when evidence that the goal is met is missing.
 
 Set a goal only when the user has asked for an outcome with a verifiable end state ("make the tests pass", "migrate every call site") and the work spans multiple turns. Not for one-off tasks, and never to widen scope: the condition must follow from their request.
 
@@ -86,7 +86,10 @@ export const SetGoalTool = buildTool({
   renderToolUseMessage(input) {
     return `Setting goal: ${input.condition}`
   },
-  async call(input) {
+  async call(input, context) {
+    if (context?.agentId) {
+      throw new Error('SetGoal cannot be used in agent contexts')
+    }
     const trimmed = input.condition.trim()
     if (!trimmed) {
       throw new Error('Goal condition cannot be empty.')

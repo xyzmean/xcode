@@ -266,6 +266,12 @@ export async function processUserInput({
   }
   queryCheckpoint('query_hooks_end')
 
+  // A blocked prompt, local status command, or synthetic task message is
+  // not the user unblocking a paused goal.
+  if (mode === 'prompt' && !isMeta && !/^\s*\/goal(?:\s|$)/i.test(inputMessage)) {
+    resumeActiveGoal()
+  }
+
   // Happy path: onQuery will clear userInputOnProcessing via startTransition
   // so it resolves in the same frame as deferredMessages (no flicker gap).
   // Error paths are handled by handlePromptSubmit's finally block.
@@ -316,9 +322,6 @@ async function processUserInputBase(
 
   if (typeof input === 'string') {
     inputString = input
-    if (!input.trim().startsWith('/goal')) {
-      resumeActiveGoal()
-    }
   } else if (input.length > 0) {
     queryCheckpoint('query_image_processing_start')
     const processedBlocks: ContentBlockParam[] = []

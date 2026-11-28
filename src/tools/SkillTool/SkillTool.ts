@@ -203,7 +203,7 @@ async function executeForkedSkill(
   })
 
   const { modifiedGetAppState, baseAgent, promptMessages, skillContent } =
-    await prepareForkedCommandContext(command, args || '', context)
+    await prepareForkedCommandContext(command, args || '', { ...context, skillInvokedBy: 'claude' })
 
   // Merge skill's effort into the agent definition so runAgent applies it
   const agentDefinition =

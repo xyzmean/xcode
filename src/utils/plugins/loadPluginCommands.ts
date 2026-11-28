@@ -395,6 +395,7 @@ function createPluginCommand(
           },
           `/${commandName}`,
           shell,
+          'plugin',
         )
 
         return [{ type: 'text', text: finalContent }]

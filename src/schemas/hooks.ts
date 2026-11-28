@@ -32,6 +32,8 @@ function buildHookSchemas() {
   const BashCommandHookSchema = z.object({
     type: z.literal('command').describe('Shell command hook type'),
     command: z.string().describe('Shell command to execute'),
+    args: z.array(z.string()).optional().describe('Literal arguments; when present, execute the command without a shell'),
+    onFailure: z.enum(['block', 'continue']).optional(),
     if: IfConditionSchema(),
     shell: z
       .enum(SHELL_TYPES)
@@ -97,6 +99,7 @@ function buildHookSchemas() {
   const HttpHookSchema = z.object({
     type: z.literal('http').describe('HTTP hook type'),
     url: z.string().url().describe('URL to POST the hook input JSON to'),
+    onFailure: z.enum(['block', 'continue']).optional(),
     if: IfConditionSchema(),
     timeout: z
       .number()

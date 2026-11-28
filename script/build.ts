@@ -94,6 +94,8 @@ const buildOptions = {
     'CONTEXT_COLLAPSE',
     'REACTIVE_COMPACT',
     'AUTO_THEME',
+    'TRANSCRIPT_CLASSIFIER',
+    'MCP_SKILLS',
   ],
   define: {
     'MACRO.VERSION': JSON.stringify(version),

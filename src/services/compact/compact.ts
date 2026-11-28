@@ -66,6 +66,7 @@ import {
   isCompactBoundaryMessage,
   normalizeMessagesForAPI,
 } from '../../utils/messages.js'
+import { getAPIProvider } from '../../utils/model/providers.js'
 import { expandPath } from '../../utils/path.js'
 import { getPlan, getPlanFilePath } from '../../utils/plans.js'
 import {
@@ -438,9 +439,6 @@ export async function compactConversation(
     )
 
     const compactPrompt = getCompactPrompt(customInstructions)
-    const summaryRequest = createUserMessage({
-      content: compactPrompt,
-    })
 
     let messagesToSummarize = messages
     let retryCacheSafeParams = cacheSafeParams
@@ -448,9 +446,8 @@ export async function compactConversation(
     let summary: string | null
     let ptlAttempts = 0
     for (;;) {
-      summaryResponse = await streamCompactSummary({
+      summaryResponse = await requestCompactSummary(compactPrompt, {
         messages: messagesToSummarize,
-        summaryRequest,
         appState,
         context,
         preCompactTokenCount,
@@ -844,9 +841,6 @@ export async function partialCompactConversation(
     context.onCompactProgress?.({ type: 'compact_start' })
 
     const compactPrompt = getPartialCompactPrompt(customInstructions, direction)
-    const summaryRequest = createUserMessage({
-      content: compactPrompt,
-    })
 
     const failureMetadata = {
       preCompactTokenCount,
@@ -866,9 +860,8 @@ export async function partialCompactConversation(
     let summary: string | null
     let ptlAttempts = 0
     for (;;) {
-      summaryResponse = await streamCompactSummary({
+      summaryResponse = await requestCompactSummary(compactPrompt, {
         messages: apiMessages,
-        summaryRequest,
         appState: context.getAppState(),
         context,
         preCompactTokenCount,
@@ -1139,6 +1132,35 @@ export function createCompactCanUseTool(): CanUseToolFn {
   })
 }
 
+type CompactSummaryParams = {
+  messages: Message[]
+  appState: Awaited<ReturnType<ToolUseContext['getAppState']>>
+  context: ToolUseContext
+  preCompactTokenCount: number
+  cacheSafeParams: CacheSafeParams
+}
+
+async function requestCompactSummary(
+  prompt: string,
+  params: CompactSummaryParams,
+): Promise<AssistantMessage> {
+  const maxAttempts = 4
+  for (let attempt = 1; ; attempt++) {
+    const lastAttempt = attempt === maxAttempts
+    const content = lastAttempt
+      ? `${prompt}\n\nThe previous summaries exceeded the output limit. Return only a concise <summary> of at most 1,000 words. Omit the <analysis> draft; prioritize the latest request, decisions, changed files, blockers, and next steps.`
+      : prompt
+    const response = await streamCompactSummary({
+      ...params,
+      summaryRequest: createUserMessage({ content }),
+      useCacheSharing: attempt === 1,
+    })
+    if (response.apiError !== 'max_output_tokens' || lastAttempt) {
+      return response
+    }
+  }
+}
+
 async function streamCompactSummary({
   messages,
   summaryRequest,
@@ -1146,13 +1168,10 @@ async function streamCompactSummary({
   context,
   preCompactTokenCount,
   cacheSafeParams,
-}: {
-  messages: Message[]
+  useCacheSharing,
+}: CompactSummaryParams & {
   summaryRequest: UserMessage
-  appState: Awaited<ReturnType<ToolUseContext['getAppState']>>
-  context: ToolUseContext
-  preCompactTokenCount: number
-  cacheSafeParams: CacheSafeParams
+  useCacheSharing: boolean
 }): Promise<AssistantMessage> {
   // When prompt cache sharing is enabled, use forked agent to reuse the
   // main conversation's cached prefix (system prompt, tools, context messages).
@@ -1182,7 +1201,7 @@ async function streamCompactSummary({
     : undefined
 
   try {
-    if (promptCacheSharingEnabled) {
+    if (useCacheSharing && promptCacheSharingEnabled) {
       try {
         // DO NOT set maxOutputTokens here. The fork piggybacks on the main thread's
         // prompt cache by sending identical cache-key params (system, tools, model,
@@ -1208,6 +1227,15 @@ async function streamCompactSummary({
         const assistantText = assistantMsg
           ? getAssistantMessageText(assistantMsg)
           : null
+        // Retry these at the summary level instead of sending the same
+        // failing transcript again through the fallback path.
+        if (
+          assistantMsg?.isApiErrorMessage &&
+          (assistantMsg.apiError === 'max_output_tokens' ||
+            assistantText?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE))
+        ) {
+          return assistantMsg
+        }
         // Guard isApiErrorMessage: query() catches API errors (including
         // APIUserAbortError on ESC) and yields them as synthetic assistant
         // messages. Without this check, an aborted compact "succeeds" with
@@ -1268,13 +1296,16 @@ async function streamCompactSummary({
 
       // Check if tool search is enabled using the main loop's tools list.
       // context.options.tools includes MCP tools merged via useMergedTools.
-      const useToolSearch = await isToolSearchEnabled(
-        context.options.mainLoopModel,
-        context.options.tools,
-        async () => appState.toolPermissionContext,
-        context.options.agentDefinitions.activeAgents,
-        'compact',
-      )
+      const isOpenAI = getAPIProvider() === 'openai'
+      const useToolSearch =
+        !isOpenAI &&
+        (await isToolSearchEnabled(
+          context.options.mainLoopModel,
+          context.options.tools,
+          async () => appState.toolPermissionContext,
+          context.options.agentDefinitions.activeAgents,
+          'compact',
+        ))
 
       // When tool search is enabled, include ToolSearchTool and MCP tools. They get
       // defer_loading: true and don't count against context - the API filters them out
@@ -1284,16 +1315,18 @@ async function streamCompactSummary({
       // get the permission-filtered set from useMergedTools — same source used for
       // isToolSearchEnabled above and normalizeMessagesForAPI below.
       // Deduplicate by name to avoid API errors when MCP tools share names with built-in tools.
-      const tools: Tool[] = useToolSearch
-        ? uniqBy(
-            [
-              FileReadTool,
-              ToolSearchTool,
-              ...context.options.tools.filter(t => t.isMcp),
-            ],
-            'name',
-          )
-        : [FileReadTool]
+      const tools: Tool[] = isOpenAI
+        ? []
+        : useToolSearch
+          ? uniqBy(
+              [
+                FileReadTool,
+                ToolSearchTool,
+                ...context.options.tools.filter(t => t.isMcp),
+              ],
+              'name',
+            )
+          : [FileReadTool]
 
       const streamingGen = queryModelWithStreaming({
         messages: normalizeMessagesForAPI(

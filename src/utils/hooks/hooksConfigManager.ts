@@ -35,6 +35,11 @@ export const getHookEventMetadata = memoize(
           values: toolNames,
         },
       },
+      PreSkillShellCommand: {
+        summary: 'Before shell injection in a skill',
+        description: 'Receives the proposed shell command and skill metadata. Exit 2 to block the command without stopping the skill. The hook cannot grant permission or modify the command.',
+        matcherMetadata: { fieldToMatch: 'tool_name', values: ['Bash', 'PowerShell'] },
+      },
       PostToolUse: {
         summary: 'After tool execution',
         description:
@@ -303,6 +308,7 @@ export function groupHooksByEventAndMatcher(
 ): Record<HookEvent, Record<string, IndividualHookConfig[]>> {
   const grouped: Record<HookEvent, Record<string, IndividualHookConfig[]>> = {
     PreToolUse: {},
+    PreSkillShellCommand: {},
     PostToolUse: {},
     PostToolUseFailure: {},
     PermissionDenied: {},

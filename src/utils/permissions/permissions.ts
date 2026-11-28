@@ -478,7 +478,7 @@ export const hasPermissionsToUseTool: CanUseToolFn = async (
   assistantMessage,
   toolUseID,
 ): Promise<PermissionDecision> => {
-  const result = await hasPermissionsToUseToolInner(tool, input, context)
+  const result = await checkToolPermissionsWithoutPrompt(tool, input, context)
 
 
   // Reset consecutive denials on any allowed tool use in auto mode.
@@ -516,9 +516,14 @@ export const hasPermissionsToUseTool: CanUseToolFn = async (
         message: DONT_ASK_REJECT_MESSAGE(tool.name),
       }
     }
+    // Auto mode only replaces implicit prompts, never a configured ask rule.
+    const explicitAsk =
+      result.decisionReason?.type === 'rule' &&
+      result.decisionReason.rule.ruleBehavior === 'ask'
     // Apply auto mode: use AI classifier instead of prompting user
     // Check this BEFORE shouldAvoidPermissionPrompts so classifiers work in headless mode
     if (
+      !explicitAsk &&
       feature('TRANSCRIPT_CLASSIFIER') &&
       (appState.toolPermissionContext.mode === 'auto' ||
         (appState.toolPermissionContext.mode === 'plan' &&
@@ -1155,7 +1160,8 @@ export async function checkRuleBasedPermissions(
   return null
 }
 
-async function hasPermissionsToUseToolInner(
+/** Check rules and the tool's own permissions without classifier or prompt hooks. */
+export async function checkToolPermissionsWithoutPrompt(
   tool: Tool,
   input: { [key: string]: unknown },
   context: ToolUseContext,

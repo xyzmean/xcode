@@ -99,6 +99,7 @@ import { StreamingToolExecutor } from './services/tools/StreamingToolExecutor.js
 import { queryCheckpoint } from './utils/queryProfiler.js'
 import { runTools } from './services/tools/toolOrchestration.js'
 import { applyToolResultBudget } from './utils/toolResultStorage.js'
+import { pauseActiveGoal } from './utils/sessionGoal.js'
 import { recordContentReplacement } from './utils/sessionStorage.js'
 import { handleStopHooks } from './query/stopHooks.js'
 import { buildQueryConfig } from './query/config.js'
@@ -1188,6 +1189,12 @@ async function* queryLoop(
       // was withheld from the stream above; only surface it if recovery
       // exhausts.
       if (isWithheldMaxOutputTokens(lastMessage)) {
+        if (querySource === 'compact') {
+          // The summarizer retries from the same transcript with a shorter
+          // brief. Don't run the main loop's mid-answer continuation here.
+          yield lastMessage
+          return { reason: 'completed' }
+        }
         // Escalating retry: if we used the capped 8k default and hit the
         // limit, retry the SAME request at 64k — no meta message, no
         // multi-turn dance. This fires once per turn (guarded by the
@@ -1283,6 +1290,16 @@ async function* queryLoop(
       }
 
       if (stopHookResult.blockingErrors.length > 0) {
+        const nextTurnCount = turnCount + (stopHookResult.goalContinuation ? 1 : 0)
+        if (stopHookResult.goalContinuation && maxTurns && nextTurnCount > maxTurns) {
+          pauseActiveGoal('Turn limit reached before the goal was met.')
+          yield createAttachmentMessage({
+            type: 'max_turns_reached',
+            maxTurns,
+            turnCount: nextTurnCount,
+          })
+          return { reason: 'max_turns', turnCount: nextTurnCount }
+        }
         const next: State = {
           messages: [
             ...messagesForQuery,
@@ -1301,7 +1318,7 @@ async function* queryLoop(
           maxOutputTokensOverride: undefined,
           pendingToolUseSummary: undefined,
           stopHookActive: true,
-          turnCount,
+          turnCount: nextTurnCount,
           transition: { reason: 'stop_hook_blocking' },
         }
         state = next

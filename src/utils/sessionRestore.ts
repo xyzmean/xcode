@@ -25,6 +25,7 @@ import type {
   AttributionSnapshotMessage,
   ContextCollapseCommitEntry,
   ContextCollapseSnapshotEntry,
+  LogOption,
   PersistedWorktreeSession,
 } from '../types/logs.js'
 import type { Message } from '../types/message.js'
@@ -301,6 +302,7 @@ type ResumeLoadResult = {
   contentReplacements?: ContentReplacementRecord[]
   contextCollapseCommits?: ContextCollapseCommitEntry[]
   contextCollapseSnapshot?: ContextCollapseSnapshotEntry
+  activeGoal?: LogOption['activeGoal']
   sessionId: UUID | undefined
   agentName?: string
   agentColor?: string
@@ -468,7 +470,7 @@ export async function processResumedConversation(
   // would delete a worktree the original session still references — so
   // strip worktreeSession from the fork path so the cache stays unset.
   restoreSessionMetadata(
-    opts.forkSession ? { ...result, worktreeSession: undefined } : result,
+    opts.forkSession ? { ...result, worktreeSession: undefined, activeGoal: undefined } : result,
   )
 
   if (!opts.forkSession) {

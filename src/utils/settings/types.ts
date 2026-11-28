@@ -514,6 +514,8 @@ export const SettingsSchema = lazySchema(() =>
             'deniedMcpServers still merges from all sources, so users can deny servers for themselves. ' +
             'Users can still add their own MCP servers, but only the admin-defined allowlist applies.',
         ),
+      disableDirectMcpSkills: z.boolean().optional().catch(undefined)
+        .describe('Managed policy: prevent skills from loading directly from MCP servers.'),
       // Force customizations through plugins only (LinkedIn ask via GTM)
       strictPluginOnlyCustomization: z
         .preprocess(

@@ -70,6 +70,12 @@ export const syncHookResponseSchema = lazySchema(() =>
     hookSpecificOutput: z
       .union([
         z.object({
+          hookEventName: z.literal('PreSkillShellCommand'),
+          permissionDecision: z.enum(['allow', 'deny', 'ask', 'defer']).optional(),
+          permissionDecisionReason: z.string().optional(),
+          updatedInput: z.record(z.string(), z.unknown()).optional(),
+        }),
+        z.object({
           hookEventName: z.literal('PreToolUse'),
           permissionDecision: permissionBehaviorSchema().optional(),
           permissionDecisionReason: z.string().optional(),

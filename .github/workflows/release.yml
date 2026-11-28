@@ -82,7 +82,7 @@ jobs:
       - run: bun run build:all
         env:
           XCODE_BUILD_VERSION: ${{ steps.version.outputs.version }}
-      - run: bun test script/openai.integration.test.ts script/ota.test.ts
+      - run: bun test script
       - name: Stage release assets
         run: |
           mkdir release

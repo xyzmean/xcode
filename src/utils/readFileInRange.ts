@@ -1,16 +1,17 @@
 // ---------------------------------------------------------------------------
-// readFileInRange — line-oriented file reader with two code paths
+// readFileInRange — line-oriented file reader
 // ---------------------------------------------------------------------------
 //
 // Returns lines [offset, offset + maxLines) from a file.
 //
 // Fast path (regular files < 10 MB):
-//   Opens the file, stats the fd, reads the whole file with readFile(),
-//   then splits lines in memory.  This avoids the per-chunk async overhead
+//   Stats the path, reads the whole file with readFile(), then splits
+//   lines in memory. This avoids the per-chunk async overhead
 //   of createReadStream and is ~2x faster for typical source files.
 //
-// Streaming path (large files, pipes, devices, etc.):
-//   Uses createReadStream with manual indexOf('\n') scanning.  Content is
+// Streaming paths (large files, pipes, devices, etc.):
+//   Linux FIFOs use a nonblocking descriptor with a 20-second deadline;
+//   other paths use createReadStream. Both scan for newlines. Content is
 //   only accumulated for lines inside the requested range — lines outside
 //   the range are counted (for totalLines) but discarded, so reading line
 //   1 of a 100 GB file won't balloon RSS.
@@ -26,9 +27,9 @@
 //   On error (including maxBytes exceeded), stream.destroy(err) emits
 //   'error' → reject (passed directly to .once('error')).
 //
-// Both paths strip UTF-8 BOM and \r (CRLF → LF).
+// All paths strip UTF-8 BOM and \r (CRLF → LF).
 //
-// mtime comes from fstat/stat on the already-open fd — no extra open().
+// mtime comes from the initial path stat or the already-open descriptor.
 //
 // maxBytes behavior depends on options.truncateOnByteLimit:
 //   false (default): legacy semantics — throws FileTooLargeError if the FILE
@@ -37,11 +38,89 @@
 //     that fits; sets truncatedByBytes in the result.  Never throws.
 // ---------------------------------------------------------------------------
 
-import { createReadStream, fstat } from 'fs'
-import { stat as fsStat, readFile } from 'fs/promises'
+import { constants, createReadStream, fstat, readSync } from 'fs'
+import { open, readFile, stat as fsStat } from 'fs/promises'
+import { StringDecoder } from 'node:string_decoder'
+import {
+  setImmediate as yieldToEventLoop,
+  setTimeout as delay,
+} from 'node:timers/promises'
 import { formatFileSize } from './format.js'
 
 const FAST_PATH_MAX_SIZE = 10 * 1024 * 1024 // 10 MB
+const FIFO_TIMEOUT_MS = 20_000
+const FIFO_POLL_INTERVAL_MS = 25
+
+// There is no blocking FIFO operation to cancel: O_NONBLOCK applies to open
+// and read, and readSync issues the syscall directly instead of handing the
+// pipe to a runtime stream that may wait for readiness on our behalf.
+async function readFifo(
+  filePath: string,
+  offset: number,
+  maxLines: number | undefined,
+  maxBytes: number | undefined,
+  truncateOnByteLimit: boolean,
+  signal?: AbortSignal,
+): Promise<ReadFileRangeResult> {
+  signal?.throwIfAborted()
+  const deadline = performance.now() + FIFO_TIMEOUT_MS
+  const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK)
+  try {
+    signal?.throwIfAborted()
+    const stats = await file.stat()
+    if (!stats.isFIFO()) {
+      throw new Error(`File changed while opening FIFO '${filePath}'`)
+    }
+    const state = createLineState(offset, maxLines, maxBytes, truncateOnByteLimit)
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    const decoder = new StringDecoder('utf8')
+    let sawWriter = false
+
+    for (;;) {
+      signal?.throwIfAborted()
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) {
+        throw new DOMException(
+          `Timed out after ${FIFO_TIMEOUT_MS / 1_000} seconds reading FIFO '${filePath}'`,
+          'TimeoutError',
+        )
+      }
+
+      let bytesRead: number | undefined
+      try {
+        bytesRead = readSync(file.fd, buffer, 0, buffer.length, null)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'EAGAIN' && code !== 'EWOULDBLOCK') throw error
+        // Empty pipe, but there is at least one writer still connected.
+        sawWriter = true
+      }
+
+      if (bytesRead) {
+        sawWriter = true
+        const text = decoder.write(buffer.subarray(0, bytesRead))
+        if (text) consumeChunk.call(state, text)
+        // A busy writer must not starve the caller's abort handler.
+        await yieldToEventLoop()
+      } else if (bytesRead === 0 && sawWriter) {
+        const tail = decoder.end()
+        if (tail) consumeChunk.call(state, tail)
+        return finishLines.call(state, stats.mtimeMs)
+      } else {
+        // Initial EOF also means "no writer yet". A writer that sends no
+        // bytes and connects and disconnects between polls is undetectable.
+        try {
+          await delay(Math.min(remaining, FIFO_POLL_INTERVAL_MS), undefined, { signal })
+        } catch (error) {
+          signal?.throwIfAborted()
+          throw error
+        }
+      }
+    }
+  } finally {
+    await file.close()
+  }
+}
 
 export type ReadFileRangeResult = {
   content: string
@@ -85,6 +164,17 @@ export async function readFileInRange(
   // For regular files under 10 MB: readFile + in-memory split (fast).
   // Everything else (large files, FIFOs, devices): streaming.
   const stats = await fsStat(filePath)
+
+  if (process.platform === 'linux' && stats.isFIFO()) {
+    return readFifo(
+      filePath,
+      offset,
+      maxLines,
+      maxBytes,
+      truncateOnByteLimit,
+      signal,
+    )
+  }
 
   if (stats.isDirectory()) {
     throw new Error(
@@ -194,16 +284,14 @@ function readFileInRangeFast(
 }
 
 // ---------------------------------------------------------------------------
-// Streaming path — createReadStream + event handlers
+// Shared streaming line scanner
 // ---------------------------------------------------------------------------
 
-type StreamState = {
-  stream: ReturnType<typeof createReadStream>
+type LineState = {
   offset: number
   endLine: number
   maxBytes: number | undefined
   truncateOnByteLimit: boolean
-  resolve: (value: ReadFileRangeResult) => void
   totalBytesRead: number
   selectedBytes: number
   truncatedByBytes: boolean
@@ -211,17 +299,30 @@ type StreamState = {
   selectedLines: string[]
   partial: string
   isFirstChunk: boolean
-  resolveMtime: (ms: number) => void
-  mtimeReady: Promise<number>
 }
 
-function streamOnOpen(this: StreamState, fd: number): void {
-  fstat(fd, (err, stats) => {
-    this.resolveMtime(err ? 0 : stats.mtimeMs)
-  })
+function createLineState(
+  offset: number,
+  maxLines: number | undefined,
+  maxBytes: number | undefined,
+  truncateOnByteLimit: boolean,
+): LineState {
+  return {
+    offset,
+    endLine: maxLines !== undefined ? offset + maxLines : Infinity,
+    maxBytes,
+    truncateOnByteLimit,
+    totalBytesRead: 0,
+    selectedBytes: 0,
+    truncatedByBytes: false,
+    currentLineIndex: 0,
+    selectedLines: [],
+    partial: '',
+    isFirstChunk: true,
+  }
 }
 
-function streamOnData(this: StreamState, chunk: string): void {
+function consumeChunk(this: LineState, chunk: string): void {
   if (this.isFirstChunk) {
     this.isFirstChunk = false
     if (chunk.charCodeAt(0) === 0xfeff) {
@@ -235,10 +336,7 @@ function streamOnData(this: StreamState, chunk: string): void {
     this.maxBytes !== undefined &&
     this.totalBytesRead > this.maxBytes
   ) {
-    this.stream.destroy(
-      new FileTooLargeError(this.totalBytesRead, this.maxBytes),
-    )
-    return
+    throw new FileTooLargeError(this.totalBytesRead, this.maxBytes)
   }
 
   const data = this.partial.length > 0 ? this.partial + chunk : chunk
@@ -303,7 +401,7 @@ function streamOnData(this: StreamState, chunk: string): void {
   }
 }
 
-function streamOnEnd(this: StreamState): void {
+function finishLines(this: LineState, mtimeMs: number): ReadFileRangeResult {
   let line = this.partial
   if (line.endsWith('\r')) {
     line = line.slice(0, -1)
@@ -327,18 +425,44 @@ function streamOnEnd(this: StreamState): void {
   this.currentLineIndex++
 
   const content = this.selectedLines.join('\n')
-  const truncated = this.truncatedByBytes
-  this.mtimeReady.then(mtimeMs => {
-    this.resolve({
-      content,
-      lineCount: this.selectedLines.length,
-      totalLines: this.currentLineIndex,
-      totalBytes: this.totalBytesRead,
-      readBytes: Buffer.byteLength(content, 'utf8'),
-      mtimeMs,
-      ...(truncated ? { truncatedByBytes: true } : {}),
-    })
+  return {
+    content,
+    lineCount: this.selectedLines.length,
+    totalLines: this.currentLineIndex,
+    totalBytes: this.totalBytesRead,
+    readBytes: Buffer.byteLength(content, 'utf8'),
+    mtimeMs,
+    ...(this.truncatedByBytes ? { truncatedByBytes: true } : {}),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// File stream — createReadStream + event handlers
+// ---------------------------------------------------------------------------
+
+type StreamState = LineState & {
+  stream: ReturnType<typeof createReadStream>
+  resolve: (value: ReadFileRangeResult) => void
+  resolveMtime: (ms: number) => void
+  mtimeReady: Promise<number>
+}
+
+function streamOnOpen(this: StreamState, fd: number): void {
+  fstat(fd, (err, stats) => {
+    this.resolveMtime(err ? 0 : stats.mtimeMs)
   })
+}
+
+function streamOnData(this: StreamState, chunk: string): void {
+  try {
+    consumeChunk.call(this, chunk)
+  } catch (error) {
+    this.stream.destroy(error as Error)
+  }
+}
+
+function streamOnEnd(this: StreamState): void {
+  this.mtimeReady.then(mtimeMs => this.resolve(finishLines.call(this, mtimeMs)))
 }
 
 function readFileInRangeStreaming(
@@ -356,18 +480,8 @@ function readFileInRangeStreaming(
         highWaterMark: 512 * 1024,
         ...(signal ? { signal } : undefined),
       }),
-      offset,
-      endLine: maxLines !== undefined ? offset + maxLines : Infinity,
-      maxBytes,
-      truncateOnByteLimit,
+      ...createLineState(offset, maxLines, maxBytes, truncateOnByteLimit),
       resolve,
-      totalBytesRead: 0,
-      selectedBytes: 0,
-      truncatedByBytes: false,
-      currentLineIndex: 0,
-      selectedLines: [],
-      partial: '',
-      isFirstChunk: true,
       resolveMtime: () => {},
       mtimeReady: null as unknown as Promise<number>,
     }

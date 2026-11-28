@@ -41,8 +41,10 @@ import {
   clearActiveGoal,
   getActiveGoalState,
   incrementGoalContinuation,
+  pauseActiveGoal,
   setGoalLastReason,
 } from '../utils/sessionGoal.js'
+import { evaluateGoal } from './evaluateGoal.js'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const extractMemoriesModule = feature('EXTRACT_MEMORIES')
@@ -67,6 +69,7 @@ import {
 type StopHookResult = {
   blockingErrors: Message[]
   preventContinuation: boolean
+  goalContinuation?: boolean
 }
 
 export async function* handleStopHooks(
@@ -461,31 +464,44 @@ export async function* handleStopHooks(
     }
 
     const activeGoalState = getActiveGoalState()
-    if (activeGoalState && !isTeammate()) {
-      const lastText = assistantMessages
-        .flatMap(m => m.message.content)
-        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-        .map(b => b.text)
-        .join('\n')
-      if (
-        lastText.includes('<!-- GOAL_COMPLETE -->') ||
-        lastText.includes('<!-- GOAL_CANCELLED -->')
-      ) {
+    const { signal } = toolUseContext.abortController
+    if (
+      activeGoalState && !activeGoalState.paused &&
+      !toolUseContext.agentId &&
+      (querySource === 'sdk' || querySource.startsWith('repl_main_thread')) &&
+      !isTeammate() && !signal.aborted
+    ) {
+      const verdict = await evaluateGoal(
+        activeGoalState.condition,
+        stopHookContext.messages,
+        toolUseContext.options.mainLoopModel,
+        signal,
+      ).catch(() => null)
+      // A cancellation or a change of goal while checking must not apply the
+      // stale verdict or schedule another turn.
+      if (signal.aborted || getActiveGoalState() !== activeGoalState) {
+        return { blockingErrors: [], preventContinuation: signal.aborted }
+      }
+      if (verdict?.met) {
         clearActiveGoal()
-      } else if (activeGoalState.paused) {
-        // Paused by PauseGoal — do not force continuation until next user message.
-      } else if (incrementGoalContinuation()) {
-        const reason =
-          'Session goal not yet marked complete with <!-- GOAL_COMPLETE -->.'
-        setGoalLastReason(reason)
-        return {
-          blockingErrors: [
-            createUserMessage({
-              content: `Active session goal is not yet complete: "${activeGoalState.condition}". Continue working until it is completely achieved and verified, then include <!-- GOAL_COMPLETE --> in your final response (or <!-- GOAL_CANCELLED --> if cancelled, or use PauseGoal if genuinely blocked on user input).`,
-            }),
-          ],
-          preventContinuation: false,
+      } else if (!verdict) {
+        const reason = 'Goal evaluation unavailable. Send a message to retry, or use /goal clear.'
+        pauseActiveGoal(reason)
+        yield createSystemMessage(reason, 'warning')
+      } else {
+        setGoalLastReason(verdict.reason)
+        if (incrementGoalContinuation()) {
+          return {
+            blockingErrors: [createUserMessage({
+              content: `Active session goal is not yet complete: ${activeGoalState.condition}\nThe separate stop check reported: ${verdict.reason}\nContinue working within the current permissions and verify the goal. Call PauseGoal only if progress requires the user's input.`,
+              isMeta: true,
+            })],
+            goalContinuation: true,
+            preventContinuation: false,
+          }
         }
+        const pause = getActiveGoalState()?.paused
+        if (pause) yield createSystemMessage(pause.reason, 'warning')
       }
     }
 

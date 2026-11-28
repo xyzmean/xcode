@@ -24,6 +24,7 @@ export type { NonNullableUsage } from './sdkUtilityTypes.js'
 // Const arrays for runtime usage
 export const HOOK_EVENTS = [
   'PreToolUse',
+  'PreSkillShellCommand',
   'PostToolUse',
   'PostToolUseFailure',
   'Notification',
