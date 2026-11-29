@@ -630,7 +630,8 @@ test.skipIf(process.platform === 'win32')('prompt suggestion is editable before 
   }
 }, 15_000)
 
-test('side queries read final function arguments even when there are no deltas', async () => {
+test('side queries only return completed function results, even when there are no deltas', async () => {
+  let mode: 'complete' | 'unfinished-item' | 'incomplete-response' = 'complete'
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -638,8 +639,12 @@ test('side queries read final function arguments even when there are no deltas',
       const item = { id: 'fc_choice', type: 'function_call', call_id: 'call_choice', name: 'Choose' }
       const events = [
         { type: 'response.output_item.added', item },
-        { type: 'response.output_item.done', item: { ...item, arguments: '{"choice":"proceed"}' } },
-        { type: 'response.completed' },
+        { type: 'response.output_item.done', item: {
+          ...item, status: mode === 'unfinished-item' ? 'incomplete' : 'completed', arguments: '{"choice":"proceed"}',
+        } },
+        mode === 'incomplete-response'
+          ? { type: 'response.done', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } }
+          : { type: 'response.completed' },
       ]
       return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''))
     },
@@ -652,7 +657,7 @@ test('side queries read final function arguments even when there are no deltas',
       model: 'claude-opus-4-6',
       messages: [{ role: 'user', content: 'Hello.' }],
     })).rejects.toThrow('xCode requires an OpenAI model')
-    const message = await sideQueryOpenAI({
+    const choose = () => sideQueryOpenAI({
       model: 'gpt-6.2-sol',
       messages: [{ role: 'user', content: 'Choose whether to proceed.' }],
       tools: [{
@@ -661,10 +666,14 @@ test('side queries read final function arguments even when there are no deltas',
       }],
       tool_choice: { type: 'tool', name: 'Choose' },
     })
-    expect(message).toMatchObject({
+    expect(await choose()).toMatchObject({
       stop_reason: 'tool_use',
       content: [{ type: 'tool_use', id: 'call_choice', name: 'Choose', input: { choice: 'proceed' } }],
     })
+    mode = 'unfinished-item'
+    expect(await choose()).toMatchObject({ stop_reason: 'end_turn', content: [] })
+    mode = 'incomplete-response'
+    await expect(choose()).rejects.toThrow('max_output_tokens')
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]
@@ -782,6 +791,55 @@ test.each([
 `)
     : responsesTurn(turn, fixtureReply))
 }, 15_000)
+
+test.each(['response.incomplete', 'response.done', 'response.completed'] as const)(
+  'Responses API never dispatches unfinished calls in %s',
+  async terminalEvent => {
+    const cutoff = terminalEvent !== 'response.completed'
+    await withResponsesCLI(async ({ requests, run }) => {
+      const { code, stdout, stderr } = await run([
+        '--tools', 'Write', '--allowedTools', 'Write', '--output-format', 'json',
+      ])
+      expect(code, stdout + stderr).toBe(0)
+      expect(requests).toHaveLength(cutoff ? 2 : 1)
+      expect(JSON.parse(stdout)).toMatchObject({
+        result: fixtureReply,
+        usage: { input_tokens: cutoff ? 200 : 100, output_tokens: cutoff ? 40 : 20 },
+      })
+      if (cutoff) {
+        const retry = requests[1]!.input
+        expect(JSON.stringify(retry)).toContain('Output token limit hit')
+        expect(JSON.stringify(retry)).not.toContain('Unfinished assistant text')
+        expect(retry.some(item => item.type === 'function_call_output')).toBe(false)
+      }
+    }, (_, turn) => {
+      if (turn > 1) return responsesTurn(turn, fixtureReply)
+      const text = { id: 'msg_1', type: 'message', phase: 'final_answer' }
+      const call = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'Write' }
+      const done = (item: object, status: string) => ({ type: 'response.output_item.done', item: { ...item, status } })
+      const events = [
+        { type: 'response.created', response: { id: 'resp_1' } },
+        { type: 'response.output_item.added', item: call },
+        // Even parseable arguments must not make an unfinished call executable.
+        done({ ...call, arguments: '{}' }, 'incomplete'),
+        ...(cutoff ? [
+          { type: 'response.output_item.added', item: { ...call, id: 'fc_2', call_id: 'call_2' } },
+          done({ ...call, id: 'fc_2', call_id: 'call_2', arguments: '{}' }, 'completed'),
+        ] : []),
+        { type: 'response.output_item.added', item: text },
+        { type: 'response.output_text.delta', item_id: text.id, delta: cutoff ? 'Unfinished assistant text' : fixtureReply },
+        done(text, cutoff ? 'incomplete' : 'completed'),
+        { type: terminalEvent, response: {
+          id: 'resp_1', status: cutoff ? 'incomplete' : 'completed',
+          ...(cutoff ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
+          usage: { input_tokens: 100, output_tokens: 20 },
+        } },
+      ]
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''))
+    })
+  },
+  15_000,
+)
 
 test('Responses API sends only the exact custom system prompt and its append text', async () => {
   await withResponsesCLI(async ({ requests, run }) => {

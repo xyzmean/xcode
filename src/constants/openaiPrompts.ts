@@ -17,7 +17,7 @@ export function getOpenAIModelFamilyGuidance(model: string): string | null {
 
   const name = normalizeOpenAIModelName(model).toLowerCase()
   if (name.includes('astra')) {
-    return 'On larger tasks, establish what a complete result looks like before starting. Continue past the first implementation through verification when the request includes both.'
+    return 'On larger tasks, establish what a complete result looks like before starting. Give a brief progress update between major phases. Continue past the first implementation through verification when the request includes both.'
   }
   if (name.includes('luna')) {
     return 'Work in small, focused steps. Check each required result before moving on and expand the investigation if the evidence or a failed check calls for it.'
