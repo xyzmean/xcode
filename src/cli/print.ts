@@ -318,7 +318,7 @@ import {
 import { asSessionId } from 'src/types/ids.js'
 import { jsonStringify } from '../utils/slowOperations.js'
 import { skillChangeDetector } from '../utils/skills/skillChangeDetector.js'
-import { getCommands } from '../commands.js'
+import { getCommands, getMcpSkillCommands, getSkillToolCommands } from '../commands.js'
 import {
   isBareMode,
   isEnvTruthy,
@@ -3045,6 +3045,29 @@ function runHeadlessStreaming(
           // Connect SDK servers AFTER response to avoid deadlock
           if (sdkServersChanged) {
             void updateSdkMcp()
+          }
+        } else if (message.request.subtype === 'reload_skills') {
+          try {
+            const root = cwd()
+            const commands = await skillChangeDetector.reload(root)
+            if (commands === null) {
+              sendControlResponseError(message, 'Reloading skills was blocked by a ConfigChange hook.')
+              continue
+            }
+            currentCommands = commands
+            const skills = uniqBy([
+              ...await getSkillToolCommands(root),
+              ...getMcpSkillCommands(getAppState().mcp.commands),
+            ], getCommandName)
+            sendControlResponseSuccess(message, {
+              skills: skills.map(cmd => ({
+                name: getCommandName(cmd),
+                description: formatDescriptionWithSource(cmd),
+                argumentHint: cmd.argumentHint || '',
+              })),
+            })
+          } catch (error) {
+            sendControlResponseError(message, errorMessage(error))
           }
         } else if (message.request.subtype === 'reload_plugins') {
           try {

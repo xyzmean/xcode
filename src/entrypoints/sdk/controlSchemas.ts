@@ -402,6 +402,15 @@ export const SDKControlMcpSetServersResponseSchema = lazySchema(() =>
     ),
 )
 
+export const SDKControlReloadSkillsRequestSchema = lazySchema(() =>
+  z.object({ subtype: z.literal('reload_skills') })
+    .describe('Reloads local skills and returns the model-visible skill list.'),
+)
+
+export const SDKControlReloadSkillsResponseSchema = lazySchema(() =>
+  z.object({ skills: z.array(SlashCommandSchema()) }),
+)
+
 export const SDKControlReloadPluginsRequestSchema = lazySchema(() =>
   z
     .object({
@@ -565,6 +574,7 @@ export const SDKControlRequestInnerSchema = lazySchema(() =>
     SDKControlCancelAsyncMessageRequestSchema(),
     SDKControlSeedReadStateRequestSchema(),
     SDKControlMcpSetServersRequestSchema(),
+    SDKControlReloadSkillsRequestSchema(),
     SDKControlReloadPluginsRequestSchema(),
     SDKControlMcpReconnectRequestSchema(),
     SDKControlMcpToggleRequestSchema(),
