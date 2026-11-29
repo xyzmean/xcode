@@ -202,7 +202,7 @@ test('Responses API runs parallel reads, edits, writes and a delegated check', a
   }
 }, 30_000)
 
-test.each(['proactive', 'reactive'] as const)('Responses API %s compact resumes without printing the summary', async trigger => {
+test.each(['proactive', 'reactive', 'cli-window', 'model-window'] as const)('Responses API applies the %s compaction policy', async trigger => {
   const dir = await mkdtemp(join(tmpdir(), 'xcode-compact-'))
   const binary = process.env.XCODE_TEST_BINARY ??
     join(import.meta.dirname, '..', 'dist', `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`, process.platform === 'win32' ? 'xcode.exe' : 'xcode')
@@ -240,7 +240,10 @@ test.each(['proactive', 'reactive'] as const)('Responses API %s compact resumes 
       }
       events.push({
         type: 'response.completed',
-        response: { id: `resp_${turn}`, usage: { input_tokens: turn === 1 && trigger === 'proactive' ? 390_000 : 100, output_tokens: 20 } },
+        response: { id: `resp_${turn}`, usage: {
+          input_tokens: turn !== 1 ? 100 : trigger === 'proactive' ? 390_000 : trigger === 'reactive' ? 100 : 80_000,
+          output_tokens: 20,
+        } },
       })
       return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
         headers: { 'Content-Type': 'text/event-stream' },
@@ -254,17 +257,28 @@ test.each(['proactive', 'reactive'] as const)('Responses API %s compact resumes 
       binary, '--print', `Read ${fixture} and return the result.`,
       '--output-format', 'stream-json', '--verbose', '--no-session-persistence',
       '--tools', 'Read', '--allowedTools', 'Read',
+      ...(trigger === 'cli-window' ? ['--autocompact', '100k'] : []),
+      ...(trigger === 'model-window' ? ['--autocompact', 'auto'] : []),
     ], {
       cwd: dir,
-      env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, OPENAI_API_KEY: 'local-test-only', OPENAI_BASE_URL: server.url.origin },
+      env: {
+        PATH: process.env.PATH, HOME: dir, USERPROFILE: dir,
+        OPENAI_API_KEY: 'local-test-only', OPENAI_BASE_URL: server.url.origin,
+        ...(trigger === 'model-window' ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '100000' } : {}),
+      },
       stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(20_000),
     })
     const [code, stdout, stderr] = await Promise.all([proc.exited, proc.stdout.text(), proc.stderr.text()])
     expect({ code, stdout, stderr, requests: requests.length }).toMatchObject({
       code: 0,
       stdout: expect.stringContaining('Task resumed and finished.'),
-      requests: trigger === 'proactive' ? 3 : 4,
+      requests: trigger === 'reactive' ? 4 : trigger === 'model-window' ? 2 : 3,
     })
+    if (trigger === 'model-window') {
+      expect(stdout).not.toContain('"subtype":"compact_boundary"')
+      expect(JSON.stringify(requests[1]!.input)).toContain(oldContext)
+      return
+    }
     expect(stdout).toContain('"subtype":"compact_boundary"')
     expect(stdout).not.toContain(summary)
     expect(stdout).not.toContain('Prompt is too long')

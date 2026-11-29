@@ -67,6 +67,7 @@ type State = {
   modelUsage: { [modelName: string]: ModelUsage }
   mainLoopModelOverride: ModelSetting | undefined
   initialMainLoopModel: ModelSetting
+  autoCompactWindowOverride?: number | 'auto'
   modelStrings: ModelStrings | null
   isInteractive: boolean
   kairosActive: boolean
@@ -851,6 +852,14 @@ export function setMainLoopModelOverride(
 
 export function setInitialMainLoopModel(model: ModelSetting): void {
   STATE.initialMainLoopModel = model
+}
+
+export function getAutoCompactWindowOverride(): number | 'auto' | undefined {
+  return STATE.autoCompactWindowOverride
+}
+
+export function setAutoCompactWindowOverride(window: number | 'auto' | undefined): void {
+  STATE.autoCompactWindowOverride = window
 }
 
 export function getSdkBetas(): string[] | undefined {

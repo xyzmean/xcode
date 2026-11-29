@@ -1,6 +1,6 @@
 import { feature } from 'bun:bundle'
 import { markPostCompaction } from 'src/bootstrap/state.js'
-import { getSdkBetas } from '../../bootstrap/state.js'
+import { getAutoCompactWindowOverride, getSdkBetas } from '../../bootstrap/state.js'
 import type { QuerySource } from '../../constants/querySource.js'
 import type { ToolUseContext } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
@@ -37,12 +37,13 @@ export function getEffectiveContextWindowSize(model: string): number {
   )
   let contextWindow = getContextWindowForModel(model, getSdkBetas())
 
-  const autoCompactWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
-  if (autoCompactWindow) {
-    const parsed = parseInt(autoCompactWindow, 10)
-    if (!isNaN(parsed) && parsed > 0) {
-      contextWindow = Math.min(contextWindow, parsed)
-    }
+  const cliWindow = getAutoCompactWindowOverride()
+  if (typeof cliWindow === 'number') {
+    contextWindow = Math.min(contextWindow, cliWindow)
+  } else if (cliWindow === undefined) {
+    const configuredWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    const parsed = configuredWindow ? parseInt(configuredWindow, 10) : NaN
+    if (parsed > 0) contextWindow = Math.min(contextWindow, parsed)
   }
 
   return contextWindow - reservedTokensForSummary

@@ -75,8 +75,9 @@ bun run build
 bun test script/openai.integration.test.ts
 ```
 
-The integration suite uses a local Responses API fixture and does not require OpenAI credentials. After building, run `bun test script` for all local checks.
+The integration suite uses a local Responses API fixture and does not require OpenAI credentials. After building, run `bun test script` for all local checks. To compare help options and SDK discovery with an installed reference build, run `bun script/parity-inventory.ts /path/to/reference dist/linux-x64/xcode`. This compares the advertised interfaces, not their behavior.
 
+- `--autocompact 100k` caps the session's compaction window at 100,000 tokens. `--autocompact auto` uses the model's window instead of the configured override. These flags do not enable automatic compaction if it is turned off.
 - `/goal <condition>` starts work and sends a separate check through Responses when the assistant would stop. `/goal status` shows the saved state, and `/goal clear` cancels it. A paused goal can be resumed with a new message.
 - In a standalone build, `xcode --permission-mode auto` opts into the permission classifier for supported GPT models. It is not the default. Explicit permission rules still apply, and an unavailable classifier does not approve the requested action.
 - `/reload-skills` refreshes local skills without restarting the session. `/skill-doctor` lists model-visible skills with no recorded local use and estimates their description cost. In supported fullscreen terminals, `/scroll-speed` adjusts mouse-wheel scrolling.
@@ -164,6 +165,7 @@ bun test script/openai.integration.test.ts
 
 Интеграционные тесты используют локальный имитатор Responses API и не требуют учётных данных OpenAI. После сборки `bun test script` запускает все локальные проверки.
 
+- `--autocompact 100k` ограничивает окно compaction в сеансе до 100 000 токенов. `--autocompact auto` использует окно модели вместо настроенного переопределения. Флаг не включает автосжатие, если оно отключено.
 - `/goal <условие>` начинает работу, а перед остановкой запускает отдельную проверку цели через Responses. `/goal status` показывает сохранённое состояние, `/goal clear` отменяет цель. Новое сообщение возобновляет приостановленную цель.
 - В автономной сборке `xcode --permission-mode auto` включает классификатор разрешений для поддерживаемых GPT-моделей. По умолчанию он выключен. Явные правила разрешений продолжают действовать; при недоступности классификатора действие не получает автоматического одобрения.
 - `/reload-skills` обновляет локальные навыки без перезапуска. `/skill-doctor` показывает видимые модели навыки без записанных локальных вызовов и оценивает расход токенов на их описания. В поддерживаемых полноэкранных терминалах `/scroll-speed` настраивает прокрутку колёсиком мыши.
