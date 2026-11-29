@@ -83,6 +83,7 @@ export const SDKControlInitializeResponseSchema = lazySchema(() =>
       available_output_styles: z.array(z.string()),
       models: z.array(ModelInfoSchema()),
       account: AccountInfoSchema(),
+      capabilities: z.array(z.string()).optional(),
       pid: z
         .number()
         .optional()
@@ -415,6 +416,7 @@ export const SDKControlReloadPluginsRequestSchema = lazySchema(() =>
   z
     .object({
       subtype: z.literal('reload_plugins'),
+      refuse_if_busy: z.boolean().optional(),
     })
     .describe(
       'Reloads plugins from disk and returns the refreshed session components.',
@@ -606,6 +608,7 @@ export const ControlErrorResponseSchema = lazySchema(() =>
     subtype: z.literal('error'),
     request_id: z.string(),
     error: z.string(),
+    error_code: z.string().optional(),
     pending_permission_requests: z
       .array(z.lazy(() => SDKControlRequestSchema()))
       .optional(),

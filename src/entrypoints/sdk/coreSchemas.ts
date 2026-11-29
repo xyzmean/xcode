@@ -1566,6 +1566,7 @@ export const SDKSystemMessageSchema = lazySchema(() =>
     permissionMode: PermissionModeSchema(),
     slash_commands: z.array(z.string()),
     output_style: z.string(),
+    capabilities: z.array(z.string()).optional(),
     skills: z.array(z.string()),
     plugins: z.array(
       z.object({

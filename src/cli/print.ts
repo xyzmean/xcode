@@ -1002,6 +1002,7 @@ function runHeadlessStreaming(
   },
   turnInterruptionState?: TurnInterruptionState,
 ): AsyncIterable<StdoutMessage> {
+  const isMainThread = (cmd: QueuedCommand) => cmd.agentId === undefined
   let running = false
   let runPhase:
     | 'draining_commands'
@@ -1911,12 +1912,6 @@ function runHeadlessStreaming(
       setupPluginHookHotReload()
     }
 
-    // Only main-thread commands (agentId===undefined) — subagent
-    // notifications are drained by the subagent's mid-turn gate in query.ts.
-    // Defined outside the try block so it's accessible in the post-finally
-    // queue re-checks at the bottom of run().
-    const isMainThread = (cmd: QueuedCommand) => cmd.agentId === undefined
-
     try {
       let command: QueuedCommand | undefined
       let waitingForAgents = false
@@ -2234,7 +2229,12 @@ function runHeadlessStreaming(
                 for (const event of drainSdkEvents()) {
                   output.enqueue(event)
                 }
-                output.enqueue(message)
+                if (message.type === 'system' && message.subtype === 'init') {
+                  const capabilities = localSdkCapabilities()
+                  output.enqueue(capabilities ? { ...message, capabilities } : message)
+                } else {
+                  output.enqueue(message)
+                }
               }
             }
           }) // end runWithWorkload
@@ -2744,6 +2744,7 @@ function runHeadlessStreaming(
   const sendControlResponseError = function (
     message: SDKControlRequest,
     errorMessage: string,
+    errorCode?: string,
   ) {
     output.enqueue({
       type: 'control_response',
@@ -2751,6 +2752,7 @@ function runHeadlessStreaming(
         subtype: 'error',
         request_id: message.request_id,
         error: errorMessage,
+        ...(errorCode !== undefined && { error_code: errorCode }),
       },
     })
   }
@@ -3070,6 +3072,20 @@ function runHeadlessStreaming(
             sendControlResponseError(message, errorMessage(error))
           }
         } else if (message.request.subtype === 'reload_plugins') {
+          if (message.request.refuse_if_busy === true) {
+            const state = getAppState()
+            const activeTurn = running && (runPhase === undefined || runPhase === 'draining_commands')
+            const activeAgent = getRunningTasks(state).some(task =>
+              task.type === 'local_agent' || task.type === 'local_workflow' || task.type === 'remote_agent' || task.type === 'dream',
+            )
+            if (activeTurn || peek(isMainThread) !== undefined || activeAgent || hasWorkingInProcessTeammates(state)) {
+              sendControlResponseError(message,
+                'The session is busy, so plugins were not reloaded. Ask again once it is idle.',
+                'reload_plugins_busy',
+              )
+              continue
+            }
+          }
           try {
             if (
               feature('DOWNLOAD_USER_SETTINGS') &&
@@ -4212,6 +4228,11 @@ export function getCanUseToolFn(
   }
 }
 
+function localSdkCapabilities(): string[] | undefined {
+  if (getIsRemoteMode() || isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) return undefined
+  return ['reload_plugins_refuse_if_busy_v1']
+}
+
 async function handleInitializeRequest(
   request: SDKControlInitializeRequest,
   requestId: string,
@@ -4351,6 +4372,7 @@ async function handleInitializeRequest(
       apiProvider: 'openai',
     },
     pid: process.pid,
+    capabilities: localSdkCapabilities(),
   }
 
   if (isFastModeEnabled() && isFastModeAvailable()) {
