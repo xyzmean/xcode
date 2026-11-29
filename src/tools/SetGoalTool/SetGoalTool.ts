@@ -22,7 +22,7 @@ Set a goal only when the user has asked for an outcome with a verifiable end sta
 
 Once a goal is set, work toward it without asking what to do. It clears by itself once met, so do not tell the user to run /goal clear after success. GetGoal shows the goal in force, and PauseGoal can pause it if you are genuinely blocked on user input.
 
-State one measurable end state with its check (e.g. "bun test exits 0"), in at most ${MAX_GOAL_LENGTH} characters. One stop-check goal is active at a time; setting a new goal replaces the current one.`
+State one measurable end state with its check (e.g. "bun test exits 0"), in at most ${MAX_GOAL_LENGTH} characters. The user can replace a goal they set with /goal. Keep an active user-set goal when choosing an intermediate task.`
 
 export const inputSchema = lazySchema(() =>
   z.object({
@@ -96,13 +96,16 @@ export const SetGoalTool = buildTool({
         `Goal condition is limited to ${MAX_GOAL_LENGTH} characters (got ${trimmed.length}).`,
       )
     }
-    const hadPrevious = getActiveGoalState() !== undefined
+    const previous = getActiveGoalState()
+    if (previous?.origin === 'user') {
+      throw new Error('An explicit user goal is already active. Use GetGoal and work toward it.')
+    }
     setActiveGoal(trimmed, 'model')
     return {
       data: {
         goal: trimmed,
         active: true,
-        ...(hadPrevious ? { replaced: true } : {}),
+        ...(previous ? { replaced: true } : {}),
       },
     }
   },

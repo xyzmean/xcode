@@ -57,6 +57,7 @@ import {
 } from './utils/messages.js'
 import { generateToolUseSummary } from './services/toolUseSummary/toolUseSummaryGenerator.js'
 import { prependUserContext, appendSystemContext } from './utils/api.js'
+import { getActiveGoalState } from './utils/sessionGoal.js'
 import {
   createAttachmentMessage,
   filterDuplicateMemoryAttachments,
@@ -659,9 +660,18 @@ async function* queryLoop(
         try {
           let streamingFallbackOccured = false
           queryCheckpoint('query_api_streaming_start')
+          const activeGoal = !toolUseContext.agentId &&
+            (querySource === 'repl_main_thread' || querySource === 'sdk')
+            ? getActiveGoalState()
+            : undefined
+          const requestPrompt = activeGoal && !activeGoal.paused
+            ? appendSystemContext(fullSystemPrompt, {
+              sessionGoal: `Work toward the user's active goal within the authorized scope: ${JSON.stringify(activeGoal.condition)}. Choose work that advances this specific goal. Respect the user's latest scope and permissions, and pause the goal if the user asks to stop. Once every required outcome is verified, end the final answer with <!-- GOAL_COMPLETE --> on its own line for the completion check.`,
+            })
+            : fullSystemPrompt
           for await (const message of deps.callModel({
             messages: prependUserContext(messagesForQuery, userContext),
-            systemPrompt: fullSystemPrompt,
+            systemPrompt: requestPrompt,
             thinkingConfig: toolUseContext.options.thinkingConfig,
             tools: toolUseContext.options.tools,
             signal: toolUseContext.abortController.signal,

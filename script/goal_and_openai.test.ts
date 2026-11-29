@@ -65,6 +65,36 @@ describe('sessionGoal & Goal tools (CC 2.1.327 parity)', () => {
     expect(getActiveGoalState()).toBeUndefined()
   })
 
+  test('continuation limit preserves the user goal and resets on resume', () => {
+    clearActiveGoal()
+    setActiveGoal('Verify every migration check')
+    try {
+      let iterations = 0
+      while (iterations < 100 && incrementGoalContinuation()) iterations++
+      expect(iterations).toBe(12)
+      expect(getActiveGoalState()).toMatchObject({
+        condition: 'Verify every migration check',
+        paused: { reason: 'Continuation limit reached' },
+      })
+      expect(resumeActiveGoal()).toBe(true)
+      expect(getActiveGoalState()?.iterations).toBe(0)
+    } finally {
+      clearActiveGoal()
+    }
+  })
+
+  test('SetGoal cannot replace an explicit user goal with a subtask', async () => {
+    clearActiveGoal()
+    setActiveGoal('Verify the complete migration')
+    try {
+      await expect(SetGoalTool.call({ condition: 'Fix search' }, {} as never))
+        .rejects.toThrow('An explicit user goal is already active')
+      expect(getActiveGoal()).toBe('Verify the complete migration')
+    } finally {
+      clearActiveGoal()
+    }
+  })
+
   test('SetGoal enforces MAX_GOAL_LENGTH = 500', async () => {
     clearActiveGoal()
     const tooLong = 'a'.repeat(MAX_GOAL_LENGTH + 1)
