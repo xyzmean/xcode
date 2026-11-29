@@ -483,6 +483,7 @@ async function runHeadlessSession(
     sdkUrl: string | undefined
     replayUserMessages: boolean | undefined
     includePartialMessages: boolean | undefined
+    promptSuggestions?: boolean
     forkSession: boolean | undefined
     rewindFiles: string | undefined
     enableAuthStatus: boolean | undefined
@@ -2170,6 +2171,7 @@ function runHeadlessStreaming(
 
           headlessProfilerCheckpoint('before_ask')
           startQueryProfile()
+          const previousCacheSafeParams = getLastCacheSafeParams()
           // Per-iteration ALS context so bg agents spawned inside ask()
           // inherit workload across their detached awaits. In-process cron
           // stamps cmd.workload; the SDK --workload flag is options.workload.
@@ -2308,6 +2310,8 @@ function runHeadlessStreaming(
           // Generate and emit prompt suggestion for SDK consumers
           if (
             options.promptSuggestions &&
+            options.outputFormat === 'stream-json' &&
+            !isBareMode() &&
             !isEnvDefinedFalsy(process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION)
           ) {
             // TS narrows suggestionState to never in the while loop body;
@@ -2318,7 +2322,7 @@ function runHeadlessStreaming(
             suggestionState.abortController = localAbort
 
             const cacheSafeParams = getLastCacheSafeParams()
-            if (!cacheSafeParams) {
+            if (!cacheSafeParams || cacheSafeParams === previousCacheSafeParams) {
               logSuggestionSuppressed(
                 'sdk_no_params',
                 undefined,
@@ -2337,6 +2341,7 @@ function runHeadlessStreaming(
                     getAppState,
                     cacheSafeParams,
                     'sdk',
+                    cacheSafeParams.openAIPromptSuggestionRequest,
                   )
                   if (!result || localAbort.signal.aborted) return
                   const suggestionMsg = {

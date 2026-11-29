@@ -958,6 +958,7 @@ async function run(): Promise<CommanderCommand> {
     return true;
   }).addOption(new Option('--debug-to-stderr', 'Enable debug mode (to stderr)').argParser(Boolean).hideHelp()).option('--debug-file <path>', 'Write debug logs to a specific file path (implicitly enables debug mode)', () => true).option('--verbose', 'Override verbose mode setting from config', () => true).option('-p, --print', 'Print response and exit (useful for pipes). Note: The workspace trust dialog is skipped when xCode is run with the -p mode. Only use this flag in directories you trust.', () => true)
   .option('--bare', 'Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, and CLAUDE.md auto-discovery. Sets CLAUDE_CODE_SIMPLE=1. Use OPENAI_API_KEY or stored ChatGPT credentials. Skills still resolve via /skill-name. Explicitly provide context via: --system-prompt[-file], --append-system-prompt[-file], --add-dir (CLAUDE.md dirs), --mcp-config, --settings, --agents, --plugin-dir.', () => true)
+  .addOption(new Option('--prompt-suggestions [value]', 'Enable prompt suggestions (print/SDK emits a prompt_suggestion event)').choices(['true', 'false', '1', '0', 'yes', 'no', 'on', 'off']).preset('true'))
   .addOption(new Option('--autocompact <auto|tokens>', 'Auto-compact window size (auto, or at least 100k tokens)').argParser(value => {
     const window = parseAutoCompactWindow(value);
     if (window === undefined) throw new InvalidArgumentError("It must be 'auto', or at least 100k (e.g. 500k, 200000, or 200 as shorthand)");
@@ -996,6 +997,7 @@ async function run(): Promise<CommanderCommand> {
   .option('--plugin-dir <path>', 'Load plugins from a directory for this session only (repeatable: --plugin-dir A --plugin-dir B)', (val: string, prev: string[]) => [...prev, val], [] as string[]).option('--disable-slash-commands', 'Disable all skills', () => true).option('--chrome', 'Enable Claude in Chrome integration').option('--no-chrome', 'Disable Claude in Chrome integration').option('--file <specs...>', 'File resources to download at startup. Format: file_id:relative_path (e.g., --file file_abc:doc.txt file_def:img.png)').action(async (prompt, options) => {
     profileCheckpoint('action_handler_start');
     setAutoCompactWindowOverride(options.autocompact);
+    const promptSuggestions = options.promptSuggestions === undefined ? undefined : isEnvTruthy(options.promptSuggestions);
 
     // --bare = one-switch minimal mode. Sets SIMPLE so all the existing
     // gates fire (CLAUDE.md, skills, hooks inside executeHooks, agent
@@ -2549,6 +2551,7 @@ async function run(): Promise<CommanderCommand> {
           tools: mcpTools
         },
         toolPermissionContext,
+        promptSuggestionEnabled: promptSuggestions === true,
         effortValue: parseEffortValue(options.effort) ?? getInitialEffortSetting(),
         ...(isFastModeEnabled() && {
           fastMode: getInitialFastModeSetting(effectiveModel ?? null)
@@ -2767,6 +2770,7 @@ async function run(): Promise<CommanderCommand> {
         sdkUrl,
         replayUserMessages: effectiveReplayUserMessages,
         includePartialMessages: effectiveIncludePartialMessages,
+        promptSuggestions,
         forkSession: options.forkSession || false,
         resumeSessionAt: options.resumeSessionAt || undefined,
         rewindFiles: options.rewindFiles,
@@ -2912,7 +2916,7 @@ async function run(): Promise<CommanderCommand> {
       },
       attribution: createEmptyAttributionState(),
       thinkingEnabled,
-      promptSuggestionEnabled: shouldEnablePromptSuggestion(),
+      promptSuggestionEnabled: promptSuggestions ?? shouldEnablePromptSuggestion(),
       sessionHooks: new Map(),
       inbox: {
         messages: []

@@ -105,7 +105,10 @@ export async function* handleStopHooks(
   // side_question SDK control_request both read this snapshot, and neither
   // depends on prompt suggestions being enabled.
   if (querySource === 'repl_main_thread' || querySource === 'sdk') {
-    saveCacheSafeParams(createCacheSafeParams(stopHookContext))
+    saveCacheSafeParams({
+      ...createCacheSafeParams(stopHookContext),
+      ...(querySource === 'sdk' && toolUseContext.getAppState().promptSuggestionEnabled && { openAIPromptSuggestionRequest }),
+    })
   }
 
   // Template job classification: when running as a dispatched job, classify

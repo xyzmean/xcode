@@ -164,7 +164,7 @@ export async function tryGenerateSuggestion(
     return null
   }
   if (isOpenAIProviderActive()) {
-    if (source !== 'cli' || getIsNonInteractiveSession() || !openAIRequest) return null
+    if (!openAIRequest || (source !== 'sdk' && (source !== 'cli' || getIsNonInteractiveSession()))) return null
   } else {
     const cacheReason = getParentCacheSuppressReason(lastAssistantMessage)
     if (cacheReason) {

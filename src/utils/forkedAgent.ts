@@ -20,6 +20,7 @@ import {
 } from '../services/analytics/index.js'
 import { accumulateUsage, updateUsage } from '../services/api/claude.js'
 import { EMPTY_USAGE, type NonNullableUsage } from '../services/api/logging.js'
+import type { OpenAIPromptSuggestionRequest } from '../services/api/openai.js'
 import type { ToolUseContext } from '../Tool.js'
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import type { AgentId } from '../types/ids.js'
@@ -65,6 +66,8 @@ export type CacheSafeParams = {
   toolUseContext: ToolUseContext
   /** Parent context messages for prompt cache sharing */
   forkContextMessages: Message[]
+  /** Completed SDK turn's tool-inert OpenAI suggestion request, when opted in. */
+  openAIPromptSuggestionRequest?: OpenAIPromptSuggestionRequest
 }
 
 // Slot written by handleStopHooks after each turn so post-turn forks

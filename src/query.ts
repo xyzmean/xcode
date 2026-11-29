@@ -681,7 +681,7 @@ async function* queryLoop(
                 streamingFallbackOccured = true
               },
               querySource,
-              ...(querySource === 'repl_main_thread' && appState.promptSuggestionEnabled && {
+              ...((querySource === 'repl_main_thread' || querySource === 'sdk') && appState.promptSuggestionEnabled && {
                 onPromptSuggestionRequest: request => { openAIPromptSuggestionRequest = request },
               }),
               agents: toolUseContext.options.agentDefinitions.activeAgents,
