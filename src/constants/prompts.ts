@@ -60,7 +60,10 @@ import { logForDebugging } from '../utils/debug.js'
 import { loadMemoryPrompt } from '../memdir/memdir.js'
 import { isUndercover } from '../utils/undercover.js'
 import { isMcpInstructionsDeltaEnabled } from '../utils/mcpInstructionsDelta.js'
-import { getOpenAIModelFamilyGuidance } from './openaiPrompts.js'
+import {
+  getOpenAITaskGuidance,
+  OPENAI_TASK_COMPLETION_GUIDANCE,
+} from './openaiPrompts.js'
 
 // Dead code elimination: conditional imports for feature-gated modules
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -191,7 +194,7 @@ function getSimpleSystemSection(): string {
 function getSimpleDoingTasksSection(): string {
   const codeStyleSubitems = [
     `Don't add features, refactor code, or make "improvements" beyond what was asked. A bug fix doesn't need surrounding code cleaned up. A simple feature doesn't need extra configurability. Don't add docstrings, comments, or type annotations to code you didn't change. Only add comments where the logic isn't self-evident.`,
-    `Don't add error handling, fallbacks, or validation for scenarios that can't happen. Trust internal code and framework guarantees. Only validate at system boundaries (user input, external APIs). Don't use feature flags or backwards-compatibility shims when you can just change the code.`,
+    `Validate untrusted data at system boundaries. Handle failure cases supported by the evidence and preserve compatibility required by existing callers and data. Avoid speculative fallbacks, feature flags, and compatibility shims.`,
     `Don't create helpers, utilities, or abstractions for one-time operations. Don't design for hypothetical future requirements. The right amount of complexity is what the task actually requires—no speculative abstractions, but no half-finished implementations either. Three similar lines of code is better than a premature abstraction.`,
     `Default to writing no comments. Only add one when the WHY is non-obvious: a hidden constraint, a subtle invariant, a workaround for a specific bug, behavior that would surprise a reader. If removing the comment wouldn't confuse a future reader, don't write it.`,
     `Don't explain WHAT the code does, since well-named identifiers already do that. Don't reference the current task, fix, or callers ("used by X", "added for the Y flow", "handles the case from issue #123"), since those belong in the PR description and rot as the codebase evolves.`,
@@ -461,6 +464,7 @@ export async function getSystemPrompt(
       getScratchpadInstructions(),
       getFunctionResultClearingSection(model),
       SUMMARIZE_TOOL_RESULTS_SECTION,
+      getOpenAITaskGuidance(model),
       getProactiveSection(),
     ].filter(s => s !== null)
   }
@@ -482,8 +486,8 @@ export async function getSystemPrompt(
     ...(keepCodingInstructions &&
     !(process.env.USER_TYPE === 'ant' && isUndercover())
       ? [
-          systemPromptSection(`openai_model_profile:${model}`, () =>
-            getOpenAIModelFamilyGuidance(model),
+          systemPromptSection(`openai_task_guidance:${model}`, () =>
+            getOpenAITaskGuidance(model),
           ),
         ]
       : []),
@@ -725,7 +729,9 @@ export function getUnameSR(): string {
   return `${osType()} ${osRelease()}`
 }
 
-export const DEFAULT_AGENT_PROMPT = `You are an agent for xCode, an interactive AI coding CLI. Given the user's message, you should use the tools available to complete the task. Complete the task fully—don't gold-plate, but don't leave it half-done. When you complete the task, respond with a concise report covering what was done and any key findings — the caller will relay this to the user, so it only needs the essentials.`
+export const DEFAULT_AGENT_PROMPT = `You are an agent for xCode, an interactive AI coding CLI. Use the available tools to complete your assigned task. The caller will relay your results to the user.
+
+${OPENAI_TASK_COMPLETION_GUIDANCE}`
 
 export async function enhanceSystemPromptWithEnvDetails(
   existingSystemPrompt: string[],

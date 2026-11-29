@@ -8,6 +8,8 @@ import { executePromptSuggestion } from '../src/services/PromptSuggestion/prompt
 import type { REPLHookContext } from '../src/utils/hooks/postSamplingHooks.js'
 import { createAssistantMessage, createUserMessage } from '../src/utils/messages.js'
 import { asSystemPrompt } from '../src/utils/systemPromptType.js'
+import { getOpenAITaskGuidance } from '../src/constants/openaiPrompts.js'
+import { CHATGPT_SUBSCRIPTION_MODELS, OPENAI_API_MODELS } from '../src/utils/model/openaiModels.js'
 
 type InputBlock = {
   type: string
@@ -24,6 +26,7 @@ type Item = {
   arguments?: string
   output?: string | InputBlock[]
   role?: string
+  phase?: string | null
   content?: InputBlock[]
 }
 
@@ -88,6 +91,14 @@ test('Responses API runs parallel reads, edits, writes and a delegated check', a
       const events: object[] = [{ type: 'response.created', response: { id } }]
       const batch = calls[turn - 1]
       if (batch) {
+        if (turn === 1) {
+          const commentary = { id: 'msg_progress', type: 'message' }
+          events.push(
+            { type: 'response.output_item.added', item: commentary },
+            { type: 'response.output_text.delta', item_id: commentary.id, delta: 'I’ll inspect both inputs.' },
+            { type: 'response.output_item.done', item: { ...commentary, phase: 'commentary' } },
+          )
+        }
         batch.forEach((item, output_index) => {
           events.push({ type: 'response.output_item.added', output_index, item: { ...item, arguments: '' } })
         })
@@ -175,6 +186,13 @@ test('Responses API runs parallel reads, edits, writes and a delegated check', a
     const toolOutputs = (request: RequestBody) => Object.fromEntries(request.input
       .filter(item => item.type === 'function_call_output')
       .map(item => [item.call_id, item.output]))
+    expect(requests[1]!.input).toContainEqual({
+      type: 'message',
+      role: 'assistant',
+      status: 'completed',
+      phase: 'commentary',
+      content: [{ type: 'output_text', text: 'I’ll inspect both inputs.' }],
+    })
     expect(toolOutputs(requests[1]!)).toMatchObject({
       call_source: expect.stringContaining('before'),
       call_reference: expect.stringContaining('reference-value'),
@@ -183,6 +201,7 @@ test('Responses API runs parallel reads, edits, writes and a delegated check', a
       call_agent_reference: expect.stringContaining('reference-value'),
     })
     expect(requests[2]!.model).toBe('gpt-6.2-sol')
+    expect(requests[2]!.instructions).toContain('Verify through the affected path.')
     expect(toolOutputs(requests[4]!)).toMatchObject({
       call_edit: expect.not.stringContaining('[Tool Error]'),
       call_write: expect.not.stringContaining('[Tool Error]'),
@@ -682,7 +701,7 @@ test('interactive OpenAI prompt suggestions preserve the parent request and disc
     async fetch(req) {
       requests.push(await req.json() as Record<string, unknown>)
       const turn = requests.length
-      const item = { type: 'message', id: `msg_${turn}` }
+      const item = { type: 'message', id: `msg_${turn}`, phase: 'final_answer' }
       const call = { type: 'function_call', id: 'fc_unexpected', call_id: 'call_unexpected', name: 'FixtureTool', arguments: '{}' }
       const events = [
         { type: 'response.created', response: { id: `resp_${turn}` } },
@@ -748,7 +767,7 @@ test('interactive OpenAI prompt suggestions preserve the parent request and disc
     expect(suggestionFields).toEqual(parentFields)
     expect(suggestionInput).toEqual([
       ...parentInput as unknown[],
-      { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Баг исправлен' }] },
+      { type: 'message', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: 'Баг исправлен' }] },
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: expect.stringContaining('[SUGGESTION MODE:') }] },
     ])
     expect(state.promptSuggestion).toMatchObject({ text: 'запусти тесты', shownAt: 0, acceptedAt: 0, generationRequestId: expect.any(String) })
@@ -874,8 +893,8 @@ test.skipIf(process.platform === 'win32')('prompt suggestion is editable before 
   }
 }, 15_000)
 
-test('side queries read final function arguments but reject incomplete responses', async () => {
-  let incomplete = false
+test('side queries only return completed function results, even when there are no deltas', async () => {
+  let mode: 'complete' | 'unfinished-item' | 'incomplete-response' = 'complete'
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -883,8 +902,10 @@ test('side queries read final function arguments but reject incomplete responses
       const item = { id: 'fc_choice', type: 'function_call', call_id: 'call_choice', name: 'Choose' }
       const events = [
         { type: 'response.output_item.added', item },
-        { type: 'response.output_item.done', item: { ...item, arguments: '{"choice":"proceed"}' } },
-        incomplete
+        { type: 'response.output_item.done', item: {
+          ...item, status: mode === 'unfinished-item' ? 'incomplete' : 'completed', arguments: '{"choice":"proceed"}',
+        } },
+        mode === 'incomplete-response'
           ? { type: 'response.done', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } }
           : { type: 'response.completed' },
       ]
@@ -899,7 +920,7 @@ test('side queries read final function arguments but reject incomplete responses
       model: 'claude-opus-4-6',
       messages: [{ role: 'user', content: 'Hello.' }],
     })).rejects.toThrow('xCode requires an OpenAI model')
-    const message = await sideQueryOpenAI({
+    const choose = () => sideQueryOpenAI({
       model: 'gpt-6.2-sol',
       messages: [{ role: 'user', content: 'Choose whether to proceed.' }],
       tools: [{
@@ -908,15 +929,14 @@ test('side queries read final function arguments but reject incomplete responses
       }],
       tool_choice: { type: 'tool', name: 'Choose' },
     })
-    expect(message).toMatchObject({
+    expect(await choose()).toMatchObject({
       stop_reason: 'tool_use',
       content: [{ type: 'tool_use', id: 'call_choice', name: 'Choose', input: { choice: 'proceed' } }],
     })
-    incomplete = true
-    await expect(sideQueryOpenAI({
-      model: 'gpt-6.2-sol',
-      messages: [{ role: 'user', content: 'Choose whether to proceed.' }],
-    })).rejects.toThrow('OpenAI sideQuery failed: max_output_tokens')
+    mode = 'unfinished-item'
+    expect(await choose()).toMatchObject({ stop_reason: 'end_turn', content: [] })
+    mode = 'incomplete-response'
+    await expect(choose()).rejects.toThrow('OpenAI sideQuery failed: max_output_tokens')
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]
@@ -993,26 +1013,93 @@ async function withResponsesCLI(
   }
 }
 
-test.each(['response.incomplete', 'response.done'] as const)(
-  'Responses API reports usage for both a truncated attempt (%s) and its retry',
-  async type => {
-    await withResponsesCLI(async ({ requests, run }) => {
-      const { code, stdout, stderr } = await run(['--tools', '', '--output-format', 'json'])
-      expect({ code, stdout, stderr }).toMatchObject({ code: 0 })
+test('every advertised GPT model gets the engineering completion instructions', () => {
+  for (const model of new Set([...OPENAI_API_MODELS, ...CHATGPT_SUBSCRIPTION_MODELS])) {
+    expect(getOpenAITaskGuidance(model)).toContain('Verify through the affected path.')
+  }
+  for (const [model, guidance] of [
+    ['openai/gpt-6.2-astra-fast', 'Continue past the first implementation'],
+    ['gpt-6.2-sol', 'move from diagnosis to action'],
+    ['gpt-5.6-luna-fast', 'small, focused steps'],
+    ['gpt-6.1-terra-fast', 'relevant edge cases'],
+    ['gpt-5.5-fast', 'across tool rounds'],
+  ] as const) {
+    expect(getOpenAITaskGuidance(model)).toContain(guidance)
+  }
+})
+
+test.each([
+  ['response.incomplete', 'max_output_tokens', true],
+  ['response.done', 'max_output_tokens', true],
+  ['response.incomplete', 'content_filter', false],
+] as const)('Responses API handles %s (%s) through the CLI', async (event, reason, resumes) => {
+  await withResponsesCLI(async ({ requests, run }) => {
+    const { code, stdout, stderr } = await run(['--tools', ''])
+    if (resumes) {
+      expect(code).toBe(0)
+      expect(stdout).toContain(fixtureReply)
+      expect(stdout).not.toContain('OpenAI response incomplete')
       expect(requests).toHaveLength(2)
+      expect(JSON.stringify(requests[1]!.input)).toContain('Output token limit hit')
+    } else {
+      expect(stdout + stderr).toContain('OpenAI response incomplete (content_filter)')
+      expect(requests).toHaveLength(1)
+    }
+  }, (_, turn) => turn === 1
+    ? new Response(`data: ${JSON.stringify({
+      type: event,
+      response: { id: 'resp_1', status: 'incomplete', incomplete_details: { reason } },
+    })}
+
+`)
+    : responsesTurn(turn, fixtureReply))
+}, 15_000)
+
+test.each(['response.incomplete', 'response.done', 'response.completed'] as const)(
+  'Responses API never dispatches unfinished calls in %s',
+  async terminalEvent => {
+    const cutoff = terminalEvent !== 'response.completed'
+    await withResponsesCLI(async ({ requests, run }) => {
+      const { code, stdout, stderr } = await run([
+        '--tools', 'Write', '--allowedTools', 'Write', '--output-format', 'json',
+      ])
+      expect(code, stdout + stderr).toBe(0)
+      expect(requests).toHaveLength(cutoff ? 2 : 1)
       expect(JSON.parse(stdout)).toMatchObject({
         result: fixtureReply,
-        usage: { input_tokens: 200, output_tokens: 40 },
+        usage: { input_tokens: cutoff ? 200 : 100, output_tokens: cutoff ? 40 : 20 },
       })
-    }, (_, turn) => turn !== 1 ? responsesTurn(turn, fixtureReply) : new Response([
-      { type: 'response.created', response: { id: 'resp_1' } },
-      { type, response: {
-        id: 'resp_1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
-        usage: { input_tokens: 100, output_tokens: 20 },
-      } },
-    ].map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
-      headers: { 'Content-Type': 'text/event-stream' },
-    }))
+      if (cutoff) {
+        const retry = requests[1]!.input
+        expect(JSON.stringify(retry)).toContain('Output token limit hit')
+        expect(JSON.stringify(retry)).not.toContain('Unfinished assistant text')
+        expect(retry.some(item => item.type === 'function_call_output')).toBe(false)
+      }
+    }, (_, turn) => {
+      if (turn > 1) return responsesTurn(turn, fixtureReply)
+      const text = { id: 'msg_1', type: 'message', phase: 'final_answer' }
+      const call = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'Write' }
+      const done = (item: object, status: string) => ({ type: 'response.output_item.done', item: { ...item, status } })
+      const events = [
+        { type: 'response.created', response: { id: 'resp_1' } },
+        { type: 'response.output_item.added', item: call },
+        // Even parseable arguments must not make an unfinished call executable.
+        done({ ...call, arguments: '{}' }, 'incomplete'),
+        ...(cutoff ? [
+          { type: 'response.output_item.added', item: { ...call, id: 'fc_2', call_id: 'call_2' } },
+          done({ ...call, id: 'fc_2', call_id: 'call_2', arguments: '{}' }, 'completed'),
+        ] : []),
+        { type: 'response.output_item.added', item: text },
+        { type: 'response.output_text.delta', item_id: text.id, delta: cutoff ? 'Unfinished assistant text' : fixtureReply },
+        done(text, cutoff ? 'incomplete' : 'completed'),
+        { type: terminalEvent, response: {
+          id: 'resp_1', status: cutoff ? 'incomplete' : 'completed',
+          ...(cutoff ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
+          usage: { input_tokens: 100, output_tokens: 20 },
+        } },
+      ]
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''))
+    })
   },
   15_000,
 )
@@ -1031,13 +1118,14 @@ test('Responses API includes default headings but omits them in --bare mode', as
   await withResponsesCLI(async ({ requests, run }) => {
     const append = 'Explicit instructions still apply in bare mode.'
     for (const args of [[], ['--bare', '--append-system-prompt', append]]) {
-      expect(await run(['--tools', 'Read', ...args])).toMatchObject({ code: 0, stdout: expect.stringContaining(fixtureReply) })
+      expect(await run(['--tools', 'Read', '--settings', '{"includeGitInstructions":false}', ...args])).toMatchObject({ code: 0, stdout: expect.stringContaining(fixtureReply) })
     }
     expect(requests).toHaveLength(2)
     const headings = (body: RequestBody) => body.instructions.split('\n').filter(line => line.startsWith('# '))
     expect(headings(requests[0]!)).toEqual(expect.arrayContaining([
-      '# System', '# Doing tasks', '# Using your tools', '# Environment', '# Model profile: Sol',
+      '# System', '# Doing tasks', '# Using your tools', '# Environment', '# Working through a task',
     ]))
+    expect(requests[0]!.instructions).toContain('move from diagnosis to action')
     expect(headings(requests[1]!)).toEqual([])
     expect(requests[1]!.instructions).toStartWith('You are xCode, an interactive AI coding CLI.\n\nCWD: ')
     expect(requests[1]!.instructions).toEndWith(`\n\n${append}`)

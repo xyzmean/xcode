@@ -38,6 +38,20 @@ import { accountOpenAIResponse, checkOpenAIRequestBudget, OpenAIBudgetError } fr
 const OPENAI_REASONING_SIG_PREFIX = 'openai_rs_v1:'
 
 type OpenAIInputItem = Record<string, unknown>
+type OpenAIMessagePhase = 'commentary' | 'final_answer' | null
+type OpenAITextBlock = Extract<BetaContentBlock, { type: 'text' }> & {
+  openAIPhase?: OpenAIMessagePhase
+}
+
+function readOpenAIMessagePhase(phase: unknown): OpenAIMessagePhase | undefined {
+  return phase === 'commentary' || phase === 'final_answer' || phase === null
+    ? phase
+    : undefined
+}
+
+function isUnfinishedOutputItem(item: Record<string, unknown>): boolean {
+  return item.status === 'incomplete' || item.status === 'in_progress'
+}
 
 export type OpenAIPromptSuggestionRequest = (
   prompt: string,
@@ -215,10 +229,12 @@ function convertMessagesToOpenAIInput(messages: Message[]): OpenAIInputItem[] {
             }
           }
         } else if (b.type === 'text' && typeof b.text === 'string' && b.text.length > 0) {
+          const phase = readOpenAIMessagePhase(b.openAIPhase)
           items.push({
             type: 'message',
             role: 'assistant',
             status: 'completed',
+            ...(phase !== undefined ? { phase } : {}),
             content: [{ type: 'output_text', text: b.text }],
           })
         } else if (b.type === 'tool_use' && typeof b.id === 'string' && typeof b.name === 'string') {
@@ -582,7 +598,7 @@ async function* streamOpenAIResponse(
 
   type ActiveItem =
     | { kind: 'thinking'; index: number; itemId: string; text: string }
-    | { kind: 'text'; index: number; itemId: string; text: string }
+    | { kind: 'text'; index: number; itemId: string; text: string; phase?: OpenAIMessagePhase }
     | { kind: 'tool_use'; index: number; itemId: string; callId: string; name: string; args: string }
 
   const activeItems = new Map<string, ActiveItem>()
@@ -633,7 +649,13 @@ async function* streamOpenAIResponse(
           ...(idx === 0 ? { ttftMs } : undefined),
         }
       } else if (item.type === 'message') {
-        activeItems.set(item.id, { kind: 'text', index: idx, itemId: item.id, text: '' })
+        activeItems.set(item.id, {
+          kind: 'text',
+          index: idx,
+          itemId: item.id,
+          text: '',
+          phase: readOpenAIMessagePhase(item.phase),
+        })
         yield {
           type: 'stream_event',
           event: {
@@ -644,7 +666,6 @@ async function* streamOpenAIResponse(
           ...(idx === 0 ? { ttftMs } : undefined),
         }
       } else if (item.type === 'function_call') {
-        hasToolCalls = true
         const callId = typeof item.call_id === 'string' ? item.call_id : item.id
         const name = typeof item.name === 'string' ? item.name : 'unknown'
         activeItems.set(item.id, {
@@ -740,6 +761,9 @@ async function* streamOpenAIResponse(
       const active = activeItems.get(item.id)
       if (!active) continue
 
+      // A done event closes the stream item; it doesn't guarantee that the
+      // assistant text or tool call itself was completed.
+      const finished = !isUnfinishedOutputItem(item)
       let block: BetaContentBlock | undefined
       if (active.kind === 'thinking') {
         const encrypted = typeof item.encrypted_content === 'string' ? item.encrypted_content : undefined
@@ -751,7 +775,7 @@ async function* streamOpenAIResponse(
           thinking: active.text,
           signature: sig,
         }
-      } else if (active.kind === 'text') {
+      } else if (finished && active.kind === 'text') {
         let finalText = active.text
         if (!finalText && Array.isArray(item.content)) {
           finalText = (item.content as Array<Record<string, unknown>>)
@@ -759,12 +783,19 @@ async function* streamOpenAIResponse(
             .map(c => c.text as string)
             .join('')
         }
-        block = {
+        const donePhase = readOpenAIMessagePhase(item.phase)
+        const phase = donePhase === undefined ? active.phase : donePhase
+        // Normalization merges messages by response ID. Keep phase on the
+        // individual text block so each item retains its own value on replay.
+        const textBlock: OpenAITextBlock = {
           type: 'text',
           text: finalText,
           citations: [],
+          ...(phase !== undefined ? { openAIPhase: phase } : {}),
         }
-      } else if (active.kind === 'tool_use') {
+        block = textBlock
+      } else if (finished && active.kind === 'tool_use') {
+        hasToolCalls = true
         const rawArgs = typeof item.arguments === 'string' ? item.arguments : active.args
         let parsedInput: Record<string, unknown> = {}
         try {
@@ -825,6 +856,8 @@ async function* streamOpenAIResponse(
       if (accountOpenAIResponse(creds, model, usage)) {
         checkOpenAIRequestBudget(creds, model)
       }
+      // Only commit output from a successful attempt. Retrying a cutoff must
+      // not dispatch even a complete call from an otherwise unfinished batch.
       if (!incomplete) {
         for (const m of yieldedMessages) {
           const mutable = m as unknown as { message: { usage: unknown; stop_reason: unknown } }
@@ -834,7 +867,7 @@ async function* streamOpenAIResponse(
         }
         if (!hasToolCalls) onCompleted?.(yieldedMessages)
       }
-      // QueryEngine adds usage on message_stop, including for attempts the query loop retries.
+      // QueryEngine adds usage on message_stop, including attempts it retries.
       yield {
         type: 'stream_event',
         event: {
@@ -1143,6 +1176,11 @@ export async function sideQueryOpenAI(opts: {
     } else if (event === 'response.output_item.done') {
       const item = d.item as Record<string, unknown> | undefined
       if (!item || typeof item.id !== 'string') continue
+      if (isUnfinishedOutputItem(item)) {
+        activeText.delete(item.id)
+        activeTool.delete(item.id)
+        continue
+      }
       if (activeText.has(item.id)) {
         contentBlocks.push({ type: 'text', text: activeText.get(item.id) ?? '', citations: [] })
         activeText.delete(item.id)
@@ -1162,12 +1200,12 @@ export async function sideQueryOpenAI(opts: {
     } else {
       const response = d.response as Record<string, unknown> | undefined
       const incomplete = event === 'response.incomplete' || (event === 'response.done' && response?.status === 'incomplete')
-      if (incomplete || event === 'response.failed' || event === 'error') {
+      if (event === 'response.failed' || event === 'error' || incomplete) {
         const final = extractOpenAIUsage(d)
         if ((final || incomplete || contentBlocks.length || activeText.size || activeTool.size) &&
             accountOpenAIResponse(creds, model, final)) checkOpenAIRequestBudget(creds, model)
         const errObj = (d.error ?? response?.error ?? response?.incomplete_details) as Record<string, unknown> | undefined
-        const msg = errObj?.message ?? errObj?.reason ?? event
+        const msg = errObj?.message ?? errObj?.reason ?? (incomplete ? 'response.incomplete' : event)
         throw new Error(`OpenAI sideQuery failed: ${msg}`)
       }
       if (event === 'response.completed' || event === 'response.done') {
