@@ -62,7 +62,7 @@ export function resumeActiveGoal(): boolean {
     return false
   }
   const { paused: _paused, ...rest } = activeGoalState
-  activeGoalState = rest
+  activeGoalState = { ...rest, iterations: 0 }
   return true
 }
 
@@ -78,7 +78,7 @@ export function incrementGoalContinuation(): boolean {
   if (!activeGoalState) return false
   if (activeGoalState.paused) return false
   if (activeGoalState.iterations >= MAX_GOAL_CONTINUATIONS) {
-    activeGoalState = undefined
+    pauseActiveGoal('Continuation limit reached')
     return false
   }
   activeGoalState = {

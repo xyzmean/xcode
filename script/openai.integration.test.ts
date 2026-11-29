@@ -841,6 +841,39 @@ test.each(['response.incomplete', 'response.done', 'response.completed'] as cons
   15_000,
 )
 
+test('an active goal rejects a partial report and continues to verified evidence', async () => {
+  let evidencePath: string
+  const condition = 'Verify both migration paths'
+  const partial = 'Fixed an unrelated search issue.\n<!-- GOAL_COMPLETE -->'
+  const final = 'Both migration paths verified.\n<!-- GOAL_COMPLETE -->\n'
+  await withResponsesCLI(async ({ dir, requests, run }) => {
+    evidencePath = join(dir, 'migration-results.txt')
+    await writeFile(evidencePath, 'Import fixture passed. Restore fixture passed.\n')
+    const { code, stdout, stderr } = await run([
+      '--tools', 'SetGoal,Read', '--allowedTools', 'SetGoal,Read', '--output-format', 'json',
+    ])
+    expect(code, stdout + stderr).toBe(0)
+    expect(JSON.parse(stdout).result).toContain('Both migration paths verified.')
+    expect(requests).toHaveLength(6)
+    expect(requests[1]!.instructions).toContain(condition)
+    expect(requests[2]!.instructions).toContain('Evaluate whether the entire session goal')
+    expect(JSON.stringify(requests[2]!.input)).toContain('unrelated search issue')
+    expect(JSON.stringify(requests[3]!.input)).toContain('Need import and restore evidence')
+    expect(JSON.stringify(requests[5]!.input)).toContain('Restore fixture passed.')
+    expect(requests[5]!.tools).toBeUndefined()
+  }, (_, turn) => {
+    const reply = [
+      { name: 'SetGoal', args: { condition } },
+      partial,
+      JSON.stringify({ complete: false, reason: 'Need import and restore evidence' }),
+      { name: 'Read', args: { file_path: evidencePath } },
+      final,
+      JSON.stringify({ complete: true, reason: 'Both fixture outcomes passed' }),
+    ][turn - 1]
+    return reply ? responsesTurn(turn, reply) : new Response(null, { status: 400 })
+  })
+}, 15_000)
+
 test('Responses API sends only the exact custom system prompt and its append text', async () => {
   await withResponsesCLI(async ({ requests, run }) => {
     const custom = '  Custom fixture instructions.\nPreserve internal line breaks.  '

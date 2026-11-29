@@ -1,4 +1,5 @@
 import { feature } from 'bun:bundle'
+import { verifySessionGoal } from './goalVerification.js'
 import { getShortcutDisplay } from '../keybindings/shortcutFormat.js'
 import { isExtractModeActive } from '../memdir/paths.js'
 import {
@@ -41,6 +42,7 @@ import {
   clearActiveGoal,
   getActiveGoalState,
   incrementGoalContinuation,
+  pauseActiveGoal,
   setGoalLastReason,
 } from '../utils/sessionGoal.js'
 
@@ -461,32 +463,67 @@ export async function* handleStopHooks(
     }
 
     const activeGoalState = getActiveGoalState()
-    if (activeGoalState && !isTeammate()) {
+    if (
+      activeGoalState && !activeGoalState.paused && !toolUseContext.agentId &&
+      (querySource === 'repl_main_thread' || querySource === 'sdk') &&
+      permissionMode !== 'plan' && !isTeammate()
+    ) {
+      const signal = toolUseContext.abortController.signal
+      if (signal.aborted) return { blockingErrors: [], preventContinuation: true }
+
       const lastText = assistantMessages
-        .flatMap(m => m.message.content)
+        .at(-1)?.message.content
         .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
         .map(b => b.text)
         .join('\n')
-      if (
-        lastText.includes('<!-- GOAL_COMPLETE -->') ||
-        lastText.includes('<!-- GOAL_CANCELLED -->')
-      ) {
-        clearActiveGoal()
-      } else if (activeGoalState.paused) {
-        // Paused by PauseGoal — do not force continuation until next user message.
-      } else if (incrementGoalContinuation()) {
-        const reason =
-          'Session goal not yet marked complete with <!-- GOAL_COMPLETE -->.'
-        setGoalLastReason(reason)
+      let reason = 'The session goal still needs verified completion.'
+      if (lastText?.trimEnd().split('\n').at(-1)?.trim() === '<!-- GOAL_COMPLETE -->') {
+        try {
+          const verdict = await verifySessionGoal(
+            activeGoalState.condition,
+            stopHookContext.messages,
+            toolUseContext.options.mainLoopModel,
+            signal,
+          )
+          if (signal.aborted) return { blockingErrors: [], preventContinuation: true }
+          if (getActiveGoalState() !== activeGoalState) {
+            return { blockingErrors: [], preventContinuation: false }
+          }
+          if (verdict.complete) {
+            clearActiveGoal()
+            return { blockingErrors: [], preventContinuation: false }
+          }
+          reason = verdict.reason
+        } catch (error) {
+          if (signal.aborted) return { blockingErrors: [], preventContinuation: true }
+          if (getActiveGoalState() !== activeGoalState) {
+            return { blockingErrors: [], preventContinuation: false }
+          }
+          reason = 'The completion check could not return a verdict.'
+          logForDebugging(`[goal] verification failed: ${errorMessage(error)}`)
+          setGoalLastReason(reason)
+          pauseActiveGoal(reason)
+          yield createSystemMessage(`Session goal paused: ${reason}`, 'warning')
+          return { blockingErrors: [], preventContinuation: false }
+        }
+      }
+
+      setGoalLastReason(reason)
+      if (incrementGoalContinuation()) {
         return {
           blockingErrors: [
             createUserMessage({
-              content: `Active session goal is not yet complete: "${activeGoalState.condition}". Continue working until it is completely achieved and verified, then include <!-- GOAL_COMPLETE --> in your final response (or <!-- GOAL_CANCELLED --> if cancelled, or use PauseGoal if genuinely blocked on user input).`,
+              content: `Active session goal: ${JSON.stringify(activeGoalState.condition)}. Missing evidence or next step: ${JSON.stringify(reason)}. Continue on the next available action that advances this goal. A partial fix, status update, or acknowledgment of an omission is a checkpoint. Verify the full condition before ending with <!-- GOAL_COMPLETE --> on its own final line. Use PauseGoal if a concrete blocker requires the user's input.`,
+              isMeta: true,
             }),
           ],
           preventContinuation: false,
         }
       }
+      yield createSystemMessage(
+        `Session goal paused after reaching its continuation limit. Goal still open: ${activeGoalState.condition}`,
+        'warning',
+      )
     }
 
     return { blockingErrors: [], preventContinuation: false }
