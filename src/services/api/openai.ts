@@ -812,20 +812,29 @@ async function* streamOpenAIResponse(
       continue
     }
 
-    if (event === 'response.completed' || event === 'response.done') {
+    if (event === 'response.completed' || event === 'response.done' || event === 'response.incomplete') {
+      const resp = payloadData.response as Record<string, unknown> | undefined
+      const incomplete = event === 'response.incomplete' || (event === 'response.done' && resp?.status === 'incomplete')
+      const details = resp?.incomplete_details as Record<string, unknown> | undefined
+      const reason = typeof details?.reason === 'string' ? details.reason : 'unknown'
+      const stopReason = incomplete
+        ? (reason === 'max_output_tokens' ? 'max_tokens' : null)
+        : (hasToolCalls ? 'tool_use' : 'end_turn')
       const usage = extractOpenAIUsage(payloadData)
       const finalUsage = usage ?? EMPTY_USAGE
-      const stopReason: 'tool_use' | 'end_turn' = hasToolCalls ? 'tool_use' : 'end_turn'
       if (accountOpenAIResponse(creds, model, usage)) {
         checkOpenAIRequestBudget(creds, model)
       }
-      for (const m of yieldedMessages) {
-        const mutable = m as unknown as { message: { usage: unknown; stop_reason: unknown } }
-        mutable.message.usage = finalUsage
-        mutable.message.stop_reason = stopReason
-        yield m
+      if (!incomplete) {
+        for (const m of yieldedMessages) {
+          const mutable = m as unknown as { message: { usage: unknown; stop_reason: unknown } }
+          mutable.message.usage = finalUsage
+          mutable.message.stop_reason = stopReason
+          yield m
+        }
+        if (!hasToolCalls) onCompleted?.(yieldedMessages)
       }
-      if (!hasToolCalls) onCompleted?.(yieldedMessages)
+      // QueryEngine adds usage on message_stop, including for attempts the query loop retries.
       yield {
         type: 'stream_event',
         event: {
@@ -844,21 +853,13 @@ async function* streamOpenAIResponse(
         type: 'stream_event',
         event: { type: 'message_stop' },
       }
-      return
-    }
-
-    if (event === 'response.incomplete') {
-      if (accountOpenAIResponse(creds, model, extractOpenAIUsage(payloadData))) {
-        checkOpenAIRequestBudget(creds, model)
+      if (incomplete) {
+        yield createAssistantAPIErrorMessage({
+          content: `OpenAI response incomplete (${reason}). The model stopped before finishing; try again or reduce the request size.`,
+          apiError: reason === 'max_output_tokens' ? 'max_output_tokens' : 'unknown',
+          error: 'unknown',
+        })
       }
-      const resp = payloadData.response as Record<string, unknown> | undefined
-      const details = resp?.incomplete_details as Record<string, unknown> | undefined
-      const reason = typeof details?.reason === 'string' ? details.reason : 'unknown'
-      yield createAssistantAPIErrorMessage({
-        content: `OpenAI response incomplete (${reason}). The model stopped before finishing; try again or reduce the request size.`,
-        apiError: reason === 'max_output_tokens' ? 'max_output_tokens' : 'unknown',
-        error: 'unknown',
-      })
       return
     }
 
@@ -1158,20 +1159,24 @@ export async function sideQueryOpenAI(opts: {
         contentBlocks.push({ type: 'tool_use', id: t.callId, name: t.name, input: parsed })
         activeTool.delete(item.id)
       }
-    } else if (event === 'response.completed' || event === 'response.done') {
-      const final = extractOpenAIUsage(d)
-      usage = final ?? EMPTY_USAGE
-      if (accountOpenAIResponse(creds, model, final)) checkOpenAIRequestBudget(creds, model)
-      completed = true
-      break
-    } else if (event === 'response.failed' || event === 'error' || event === 'response.incomplete') {
-      const final = extractOpenAIUsage(d)
-      if ((final || event === 'response.incomplete' || contentBlocks.length || activeText.size || activeTool.size) &&
-          accountOpenAIResponse(creds, model, final)) checkOpenAIRequestBudget(creds, model)
+    } else {
       const response = d.response as Record<string, unknown> | undefined
-      const errObj = (d.error ?? response?.error ?? response?.incomplete_details) as Record<string, unknown> | undefined
-      const msg = errObj?.message ?? errObj?.reason ?? event
-      throw new Error(`OpenAI sideQuery failed: ${msg}`)
+      const incomplete = event === 'response.incomplete' || (event === 'response.done' && response?.status === 'incomplete')
+      if (incomplete || event === 'response.failed' || event === 'error') {
+        const final = extractOpenAIUsage(d)
+        if ((final || incomplete || contentBlocks.length || activeText.size || activeTool.size) &&
+            accountOpenAIResponse(creds, model, final)) checkOpenAIRequestBudget(creds, model)
+        const errObj = (d.error ?? response?.error ?? response?.incomplete_details) as Record<string, unknown> | undefined
+        const msg = errObj?.message ?? errObj?.reason ?? event
+        throw new Error(`OpenAI sideQuery failed: ${msg}`)
+      }
+      if (event === 'response.completed' || event === 'response.done') {
+        const final = extractOpenAIUsage(d)
+        usage = final ?? EMPTY_USAGE
+        if (accountOpenAIResponse(creds, model, final)) checkOpenAIRequestBudget(creds, model)
+        completed = true
+        break
+      }
     }
   }
 

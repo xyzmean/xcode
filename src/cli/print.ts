@@ -318,7 +318,7 @@ import {
 import { asSessionId } from 'src/types/ids.js'
 import { jsonStringify } from '../utils/slowOperations.js'
 import { skillChangeDetector } from '../utils/skills/skillChangeDetector.js'
-import { getCommands, clearCommandsCache } from '../commands.js'
+import { getCommands } from '../commands.js'
 import {
   isBareMode,
   isEnvTruthy,
@@ -1817,10 +1817,9 @@ function runHeadlessStreaming(
 
   // Subscribe to skill changes for hot reloading
   const unsubscribeSkillChanges = skillChangeDetector.subscribe(() => {
-    clearCommandsCache()
     void getCommands(cwd()).then(newCommands => {
       currentCommands = newCommands
-    })
+    }, logError)
   })
 
   // Proactive mode: schedule a tick to keep the model looping autonomously.

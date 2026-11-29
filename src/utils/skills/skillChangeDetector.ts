@@ -4,12 +4,15 @@ import { getAdditionalDirectoriesForClaudeMd } from '../../bootstrap/state.js'
 import {
   clearCommandMemoizationCaches,
   clearCommandsCache,
+  getCommands,
+  type Command,
 } from '../../commands.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../../services/analytics/index.js'
 import {
+  clearDynamicSkills,
   clearSkillCaches,
   getSkillsPath,
   onDynamicSkillsLoaded,
@@ -168,6 +171,19 @@ export function dispose(): Promise<void> {
  */
 export const subscribe = skillsChanged.subscribe
 
+async function reload(cwd: string): Promise<Command[] | null> {
+  if (hasBlockingResult(await executeConfigChangeHooks('skills'))) return null
+  // Do not reload plugin registrations or reconnect MCP servers. Reset nested
+  // discovery so changed or removed nested skills are not served from memory.
+  clearDynamicSkills()
+  clearSkillCaches()
+  clearCommandMemoizationCaches()
+  resetSentSkillNames()
+  const commands = await getCommands(cwd)
+  skillsChanged.emit()
+  return commands
+}
+
 async function getWatchablePaths(): Promise<string[]> {
   const fs = getFsImplementation()
   const paths: string[] = []
@@ -271,7 +287,6 @@ function scheduleReload(changedPath: string): void {
       )
       return
     }
-    clearSkillCaches()
     clearCommandsCache()
     resetSentSkillNames()
     skillsChanged.emit()
@@ -307,5 +322,6 @@ export const skillChangeDetector = {
   initialize,
   dispose,
   subscribe,
+  reload,
   resetForTesting,
 }

@@ -4,7 +4,7 @@ import { useCopyOnSelect, useSelectionBgColor } from '../hooks/useCopyOnSelect.j
 import type { ScrollBoxHandle } from '../ink/components/ScrollBox.js';
 import { useSelection } from '../ink/hooks/use-selection.js';
 import type { FocusMove, SelectionState } from '../ink/selection.js';
-import { isXtermJs } from '../ink/terminal.js';
+import { getXtversionName, isXtermJs } from '../ink/terminal.js';
 import { getClipboardPath } from '../ink/termio/osc.js';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- Esc needs conditional propagation based on selection state
 import { type Key, useInput } from '../ink.js';
@@ -33,10 +33,9 @@ type Props = {
 // pendingScrollDelta accumulator + proportional drain in
 // render-node-to-output handles smooth catch-up on big bursts.
 //
-// xterm.js (VS Code/Cursor/Windsurf integrated terminals) sends exactly 1
-// event per wheel notch — no pre-amplification. A separate exponential
-// decay curve (below) compensates for the lower event rate, with burst
-// detection and gap-dependent caps tuned to VS Code's event patterns.
+// Lower-rate xterm.js terminals send one event per notch and use the decay
+// curve below. High-rate xterm.js hosts usually pre-amplify their events, so
+// scroll one configured step per event without ramping.
 
 // Native terminals: hard-window linear ramp. Events closer than the window
 // ramp the multiplier; idle gaps reset to `base` (default 1). Some emulators
@@ -81,16 +80,10 @@ const WHEEL_MODE_RAMP = 3;
 // guard doesn't catch it) is what this protects against.
 const WHEEL_MODE_IDLE_DISENGAGE_MS = 1500;
 
-// xterm.js: exponential decay. momentum=0.5^(gap/hl) — slow click → m≈0
-// → mult→1 (precision); fast → m≈1 → carries momentum. Steady-state
-// = 1 + step×m/(1-m), capped. Measured event rates in VS Code (wheel.log):
-// sustained scroll sends events at 20-50ms gaps (20-40 Hz), plus 0-2ms
-// same-batch bursts on flicks. Cap is low (3–6, gap-dependent) because event
-// frequency is high — at 40 Hz × 6 = 240 rows/sec max demand, which the
-// adaptive drain at ~200fps (measured) handles. Higher cap → pending explosion.
-// Tuned empirically (boris 2026-03). See docs/research/terminal-scroll-*.
+// Lower-rate terminals: exponential decay. Fast events carry momentum;
+// slow events are capped to preserve precision.
 const WHEEL_DECAY_HALFLIFE_MS = 150;
-const WHEEL_DECAY_STEP = 5;
+const WHEEL_DECAY_STEP = 7;
 // Same-batch events (<BURST_MS) arrive in one stdin batch — the terminal
 // is doing proportional reporting. Treat as 1 row/event like native.
 const WHEEL_BURST_MS = 5;
@@ -98,9 +91,8 @@ const WHEEL_BURST_MS = 5;
 // fast events cap higher for throughput (adaptive drain handles backlog).
 const WHEEL_DECAY_GAP_MS = 80;
 const WHEEL_DECAY_CAP_SLOW = 3; // gap ≥ GAP_MS: precision
-const WHEEL_DECAY_CAP_FAST = 6; // gap < GAP_MS: throughput
-// Idle threshold: gaps beyond this reset to the kick value (2) so the
-// first click after a pause feels responsive regardless of direction.
+const WHEEL_DECAY_CAP_FAST = 36; // gap < GAP_MS: throughput
+// After idle, kick by at least two lines for visible movement.
 const WHEEL_DECAY_IDLE_MS = 500;
 
 /**
@@ -143,13 +135,13 @@ export type WheelAccelState = {
   time: number;
   mult: number;
   dir: 0 | 1 | -1;
-  xtermJs: boolean;
-  /** Carried fractional scroll (xterm.js only). scrollBy floors, so without
+  useDecayCurve: boolean;
+  wheelFlood: boolean;
+  /** Carried fractional scroll (decay curve only). scrollBy floors, so without
    *  this a mult of 1.5 gives 1 row every time. Carrying the remainder gives
    *  1,2,1,2 on average for mult=1.5 — correct throughput over time. */
   frac: number;
-  /** Native-path baseline rows/event. Reset value on idle/reversal; ramp
-   *  builds on top. xterm.js path ignores this (own kick=2 tuning). */
+  /** Baseline rows/event used on idle and when starting a new gesture. */
   base: number;
   /** Deferred direction flip (native only). Might be encoder bounce or a
    *  real reversal — resolved by the NEXT event. Real reversal loses 1 row
@@ -174,15 +166,25 @@ export type WheelAccelState = {
  *  step=0 (scrollBy(0) is a no-op, onScroll(false) is idempotent). Exported
  *  for tests. */
 export function computeWheelStep(state: WheelAccelState, dir: 1 | -1, now: number): number {
-  if (!state.xtermJs) {
+  if (state.wheelFlood) {
+    const gap = now - state.time;
+    state.time = now;
+    state.dir = dir;
+    // The isolated event is usually a discrete wheel notch; closely spaced
+    // events are pre-multiplied by the terminal and should not be ramped.
+    state.mult = gap > WHEEL_ACCEL_WINDOW_MS ? state.base * 3 : state.base;
+    return Math.max(1, Math.floor(state.mult));
+  }
+  if (!state.useDecayCurve) {
     // Device-switch guard ①: idle disengage. Runs BEFORE pendingFlip resolve
     // so a pending bounce (28% of last-mouse-events) doesn't bypass it via
     // the real-reversal early return. state.time is either the last committed
     // event OR the deferred flip — both count as "last activity".
-    if (state.wheelMode && now - state.time > WHEEL_MODE_IDLE_DISENGAGE_MS) {
+    if (now - state.time > WHEEL_MODE_IDLE_DISENGAGE_MS) {
       state.wheelMode = false;
       state.burstCount = 0;
       state.mult = state.base;
+      state.dir = 0;
     }
 
     // Resolve any deferred flip BEFORE touching state.time/dir — we need the
@@ -196,7 +198,7 @@ export function computeWheelStep(state: WheelAccelState, dir: 1 | -1, now: numbe
         state.dir = dir;
         state.time = now;
         state.mult = state.base;
-        return Math.floor(state.mult);
+        return Math.max(1, Math.floor(state.mult));
       }
       // Bounce confirmed: flipped back to original dir within the window.
       // state.dir/mult unchanged from pre-bounce. state.time was advanced to
@@ -246,10 +248,10 @@ export function computeWheelStep(state: WheelAccelState, dir: 1 | -1, now: numbe
       // rounding loss is minor at high mult, and frac persisting across idle
       // was causing off-by-one on the first click back.
       const m = Math.pow(0.5, gap / WHEEL_DECAY_HALFLIFE_MS);
-      const cap = Math.max(WHEEL_MODE_CAP, state.base * 2);
+      const cap = Math.max(WHEEL_MODE_CAP * Math.min(state.base, 1), state.base * 2);
       const next = 1 + (state.mult - 1) * m + WHEEL_MODE_STEP * m;
       state.mult = Math.min(cap, next, state.mult + WHEEL_MODE_RAMP);
-      return Math.floor(state.mult);
+      return Math.max(1, Math.floor(state.mult));
     }
 
     // ─── TRACKPAD / HI-RES (native, non-wheel-mode) ───
@@ -259,31 +261,21 @@ export function computeWheelStep(state: WheelAccelState, dir: 1 | -1, now: numbe
     if (gap > WHEEL_ACCEL_WINDOW_MS) {
       state.mult = state.base;
     } else {
-      const cap = Math.max(WHEEL_ACCEL_MAX, state.base * 2);
+      const cap = Math.max(WHEEL_ACCEL_MAX * Math.min(state.base, 1), state.base * 2);
       state.mult = Math.min(cap, state.mult + WHEEL_ACCEL_STEP);
     }
-    return Math.floor(state.mult);
+    return Math.max(1, Math.floor(state.mult));
   }
 
-  // ─── VSCODE (xterm.js, browser wheel events) ───
-  // Browser wheel events — no encoder bounce, no SGR bursts. Decay curve
-  // unchanged from the original tuning. Same formula shape as wheel mode
-  // above (keep in sync) but STEP=5 not 15 — higher event rate here.
+  // Same-batch events already carry the terminal's acceleration; otherwise
+  // decay toward the slow cap or accelerate a sustained gesture.
   const gap = now - state.time;
   const sameDir = dir === state.dir;
   state.time = now;
   state.dir = dir;
-  // xterm.js path. Debug log shows two patterns: (a) 20-50ms gaps during
-  // sustained scroll (~30 Hz), (b) <5ms same-batch bursts on flicks. For
-  // (b) give 1 row/event — the burst count IS the acceleration, same as
-  // native. For (a) the decay curve gives 3-5 rows. For sparse events
-  // (100ms+, slow deliberate scroll) the curve gives 1-3.
   if (sameDir && gap < WHEEL_BURST_MS) return 1;
   if (!sameDir || gap > WHEEL_DECAY_IDLE_MS) {
-    // Direction reversal or long idle: start at 2 (not 1) so the first
-    // click after a pause moves a visible amount. Without this, idle-
-    // then-resume in the same direction decays to mult≈1 (1 row).
-    state.mult = 2;
+    state.mult = Math.max(2, state.base);
     state.frac = 0;
   } else {
     const m = Math.pow(0.5, gap / WHEEL_DECAY_HALFLIFE_MS);
@@ -296,27 +288,41 @@ export function computeWheelStep(state: WheelAccelState, dir: 1 | -1, now: numbe
   return rows;
 }
 
-/** Read CLAUDE_CODE_SCROLL_SPEED, default 1, clamp (0, 20].
- *  Some terminals pre-multiply wheel events (ghostty discrete=3, iTerm2
- *  "faster scroll") — base=1 is correct there. Others send 1 event/notch —
- *  set CLAUDE_CODE_SCROLL_SPEED=3 to match vim/nvim/opencode. We can't
- *  detect which kind of terminal we're in, hence the knob. Called lazily
- *  from initAndLogWheelAccel so globalSettings.env has loaded. */
-export function readScrollSpeedBase(): number {
-  const raw = process.env.CLAUDE_CODE_SCROLL_SPEED;
-  if (!raw) return 1;
-  const n = parseFloat(raw);
-  return Number.isNaN(n) || n <= 0 ? 1 : Math.min(n, 20);
+export const SCROLL_SPEED_ENV = 'CLAUDE_CODE_SCROLL_SPEED';
+
+export function readScrollSpeedBase(autoBase = getWheelScrollProfile().autoBase): number {
+  const n = parseFloat(process.env[SCROLL_SPEED_ENV] ?? '');
+  return Number.isNaN(n) || n <= 0 ? autoBase : Math.min(n, 20);
 }
 
-/** Initial wheel accel state. xtermJs=true selects the decay curve.
- *  base is the native-path baseline rows/event (default 1). */
-export function initWheelAccel(xtermJs = false, base = 1): WheelAccelState {
+/** Read lazily so the XTVERSION probe has had a chance to reply over SSH. */
+export function getWheelScrollProfile() {
+  const xtermJs = isXtermJs();
+  const windowsTerminal = !!process.env.WT_SESSION;
+  const windows = process.platform === 'win32' || windowsTerminal;
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(process.env.TERM_PROGRAM_VERSION ?? '');
+  const vscodeVersion = process.env.TERM_PROGRAM === 'vscode' && match
+    ? Number(match[1]) * 1_000_000 + Number(match[2]) * 1_000 + Number(match[3])
+    : undefined;
+  const wheelFlood = process.env.CURSOR_TRACE_ID !== undefined ||
+    !!process.env.VSCODE_GIT_ASKPASS_MAIN?.includes('cursor') ||
+    (vscodeVersion === undefined
+      ? !!getXtversionName()?.startsWith('xterm.js')
+      : vscodeVersion >= 1_092_000 && vscodeVersion < 1_105_000);
+  return {
+    autoBase: !wheelFlood && (xtermJs || windows) ? 3 : 1,
+    useDecayCurve: !wheelFlood && (xtermJs || windows),
+    wheelFlood,
+  };
+}
+
+export function initWheelAccel(useDecayCurve = false, base = 1, wheelFlood = false): WheelAccelState {
   return {
     time: 0,
     mult: base,
     dir: 0,
-    xtermJs,
+    useDecayCurve,
+    wheelFlood,
     frac: 0,
     base,
     pendingFlip: false,
@@ -325,17 +331,15 @@ export function initWheelAccel(xtermJs = false, base = 1): WheelAccelState {
   };
 }
 
-// Lazy-init helper. isXtermJs() combines the TERM_PROGRAM env check + async
-// XTVERSION probe — the probe may not have resolved at render time, so this
-// is called on the first wheel event (>>50ms after startup) when it's settled.
-// Logs detected mode once so --debug users can verify SSH detection worked.
-// The renderer also calls isXtermJsHost() (in render-node-to-output) to
-// select the drain algorithm — no state to pass through.
-function initAndLogWheelAccel(): WheelAccelState {
-  const xtermJs = isXtermJs();
-  const base = readScrollSpeedBase();
-  logForDebugging(`wheel accel: ${xtermJs ? 'decay (xterm.js)' : 'window (native)'} · base=${base} · TERM_PROGRAM=${process.env.TERM_PROGRAM ?? 'unset'}`);
-  return initWheelAccel(xtermJs, base);
+/** A new preview/reset takes effect on the next wheel event, not on remount. */
+export function refreshWheelAccel(previous: WheelAccelState | null): WheelAccelState {
+  const { autoBase, useDecayCurve, wheelFlood } = getWheelScrollProfile();
+  const base = readScrollSpeedBase(autoBase);
+  if (previous?.base === base && previous.useDecayCurve === useDecayCurve && previous.wheelFlood === wheelFlood) {
+    return previous;
+  }
+  logForDebugging(`wheel accel: ${wheelFlood ? 'high-rate' : useDecayCurve ? 'decay' : 'window (native)'} · base=${base} · TERM_PROGRAM=${process.env.TERM_PROGRAM ?? 'unset'}`);
+  return initWheelAccel(useDecayCurve, base, wheelFlood);
 }
 
 // Drag-to-scroll: when dragging past the viewport edge, scroll by this many
@@ -472,7 +476,7 @@ export function ScrollKeybindingHandler({
       // the wheel event instead (e.g. Settings Config's list navigation
       // inside the centered Modal, where the paginated slice always fits).
       if (!s_2 || s_2.getScrollHeight() <= s_2.getViewportHeight()) return false;
-      wheelAccel.current ??= initAndLogWheelAccel();
+      wheelAccel.current = refreshWheelAccel(wheelAccel.current);
       scrollUp(s_2, computeWheelStep(wheelAccel.current, -1, performance.now()));
       onScroll?.(false, s_2);
     },
@@ -480,7 +484,7 @@ export function ScrollKeybindingHandler({
       selection.clearSelection();
       const s_3 = scrollRef.current;
       if (!s_3 || s_3.getScrollHeight() <= s_3.getViewportHeight()) return false;
-      wheelAccel.current ??= initAndLogWheelAccel();
+      wheelAccel.current = refreshWheelAccel(wheelAccel.current);
       const step = computeWheelStep(wheelAccel.current, 1, performance.now());
       const reachedBottom = scrollDown(s_3, step);
       onScroll?.(reachedBottom, s_3);

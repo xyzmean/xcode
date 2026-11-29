@@ -860,7 +860,8 @@ test.skipIf(process.platform === 'win32')('prompt suggestion is editable before 
   }
 }, 15_000)
 
-test('side queries read final function arguments even when there are no deltas', async () => {
+test('side queries read final function arguments but reject incomplete responses', async () => {
+  let incomplete = false
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -869,7 +870,9 @@ test('side queries read final function arguments even when there are no deltas',
       const events = [
         { type: 'response.output_item.added', item },
         { type: 'response.output_item.done', item: { ...item, arguments: '{"choice":"proceed"}' } },
-        { type: 'response.completed' },
+        incomplete
+          ? { type: 'response.done', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } }
+          : { type: 'response.completed' },
       ]
       return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''))
     },
@@ -895,6 +898,11 @@ test('side queries read final function arguments even when there are no deltas',
       stop_reason: 'tool_use',
       content: [{ type: 'tool_use', id: 'call_choice', name: 'Choose', input: { choice: 'proceed' } }],
     })
+    incomplete = true
+    await expect(sideQueryOpenAI({
+      model: 'gpt-6.2-sol',
+      messages: [{ role: 'user', content: 'Choose whether to proceed.' }],
+    })).rejects.toThrow('OpenAI sideQuery failed: max_output_tokens')
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]
@@ -970,6 +978,30 @@ async function withResponsesCLI(
     await rm(dir, { recursive: true, force: true })
   }
 }
+
+test.each(['response.incomplete', 'response.done'] as const)(
+  'Responses API reports usage for both a truncated attempt (%s) and its retry',
+  async type => {
+    await withResponsesCLI(async ({ requests, run }) => {
+      const { code, stdout, stderr } = await run(['--tools', '', '--output-format', 'json'])
+      expect({ code, stdout, stderr }).toMatchObject({ code: 0 })
+      expect(requests).toHaveLength(2)
+      expect(JSON.parse(stdout)).toMatchObject({
+        result: fixtureReply,
+        usage: { input_tokens: 200, output_tokens: 40 },
+      })
+    }, (_, turn) => turn !== 1 ? responsesTurn(turn, fixtureReply) : new Response([
+      { type: 'response.created', response: { id: 'resp_1' } },
+      { type, response: {
+        id: 'resp_1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+        usage: { input_tokens: 100, output_tokens: 20 },
+      } },
+    ].map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+      headers: { 'Content-Type': 'text/event-stream' },
+    }))
+  },
+  15_000,
+)
 
 test('Responses API sends only the exact custom system prompt and its append text', async () => {
   await withResponsesCLI(async ({ requests, run }) => {
