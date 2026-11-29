@@ -102,7 +102,7 @@ import { getContextWindowForModel } from './utils/context.js';
 import { parseAutoCompactWindow } from './utils/autoCompactWindow.js';
 import { loadConversationForResume } from './utils/conversationRecovery.js';
 import { buildDeepLinkBanner } from './utils/deepLink/banner.js';
-import { hasNodeOption, isBareMode, isEnvTruthy, isInProtectedNamespace } from './utils/envUtils.js';
+import { enableSafeMode, hasNodeOption, isBareMode, isEnvTruthy, isInProtectedNamespace, isSafeMode } from './utils/envUtils.js';
 import { refreshExampleCommands } from './utils/exampleCommands.js';
 import type { FpsMetrics } from './utils/fpsTracker.js';
 import { getWorktreePaths } from './utils/getWorktreePaths.js';
@@ -958,6 +958,7 @@ async function run(): Promise<CommanderCommand> {
     return true;
   }).addOption(new Option('--debug-to-stderr', 'Enable debug mode (to stderr)').argParser(Boolean).hideHelp()).option('--debug-file <path>', 'Write debug logs to a specific file path (implicitly enables debug mode)', () => true).option('--verbose', 'Override verbose mode setting from config', () => true).option('-p, --print', 'Print response and exit (useful for pipes). Note: The workspace trust dialog is skipped when xCode is run with the -p mode. Only use this flag in directories you trust.', () => true)
   .option('--bare', 'Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, and CLAUDE.md auto-discovery. Sets CLAUDE_CODE_SIMPLE=1. Use OPENAI_API_KEY or stored ChatGPT credentials. Skills still resolve via /skill-name. Explicitly provide context via: --system-prompt[-file], --append-system-prompt[-file], --add-dir (CLAUDE.md dirs), --mcp-config, --settings, --agents, --plugin-dir.', () => true)
+  .option('--safe-mode', 'Troubleshooting mode: skip custom instructions, skills, plugins, agents, and MCP while retaining managed policy and normal permissions')
   .addOption(new Option('--prompt-suggestions [value]', 'Enable prompt suggestions (print/SDK emits a prompt_suggestion event)').choices(['true', 'false', '1', '0', 'yes', 'no', 'on', 'off']).preset('true'))
   .addOption(new Option('--autocompact <auto|tokens>', 'Auto-compact window size (auto, or at least 100k tokens)').argParser(value => {
     const window = parseAutoCompactWindow(value);
@@ -996,6 +997,7 @@ async function run(): Promise<CommanderCommand> {
   // --plugin-dir takes exactly one arg; repeat the flag for multiple dirs.
   .option('--plugin-dir <path>', 'Load plugins from a directory for this session only (repeatable: --plugin-dir A --plugin-dir B)', (val: string, prev: string[]) => [...prev, val], [] as string[]).option('--disable-slash-commands', 'Disable all skills', () => true).option('--chrome', 'Enable Claude in Chrome integration').option('--no-chrome', 'Disable Claude in Chrome integration').option('--file <specs...>', 'File resources to download at startup. Format: file_id:relative_path (e.g., --file file_abc:doc.txt file_def:img.png)').action(async (prompt, options) => {
     profileCheckpoint('action_handler_start');
+    if (options.safeMode) enableSafeMode();
     setAutoCompactWindowOverride(options.autocompact);
     const promptSuggestions = options.promptSuggestions === undefined ? undefined : isEnvTruthy(options.promptSuggestions);
 
@@ -1525,8 +1527,8 @@ async function run(): Promise<CommanderCommand> {
     };
     // Store the explicit CLI flag so teammates can inherit it
     setChromeFlagOverride(chromeOpts.chrome);
-    const enableClaudeInChrome = shouldEnableClaudeInChrome(chromeOpts.chrome) && ("external" === 'ant' || isClaudeAISubscriber());
-    const autoEnableClaudeInChrome = !enableClaudeInChrome && shouldAutoEnableClaudeInChrome();
+    const enableClaudeInChrome = !isSafeMode() && shouldEnableClaudeInChrome(chromeOpts.chrome) && ("external" === 'ant' || isClaudeAISubscriber());
+    const autoEnableClaudeInChrome = !isSafeMode() && !enableClaudeInChrome && shouldAutoEnableClaudeInChrome();
     if (enableClaudeInChrome) {
       const platform = getPlatform();
       try {
@@ -1625,6 +1627,9 @@ async function run(): Promise<CommanderCommand> {
         logForDebugging(`[Computer Use MCP] Setup failed: ${errorMessage(error)}`);
       }
     }
+
+    // Explicit MCP configuration is validated above, but never activated in safe mode.
+    if (isSafeMode()) dynamicMcpConfig = {};
 
     // Store additional directories for CLAUDE.md loading (controlled by env var)
     setAdditionalDirectoriesForClaudeMd(addDir);
@@ -1782,7 +1787,7 @@ async function run(): Promise<CommanderCommand> {
     // --bare / SIMPLE: skip claude.ai proxy servers (datadog, Gmail,
     // Slack, BigQuery, PubMed — 6-14s each to connect). Scripted calls
     // that need MCP pass --mcp-config explicitly.
-    !isBareMode() ? fetchClaudeAIMcpConfigsIfEligible().then(configs => {
+    !isBareMode() && !isSafeMode() ? fetchClaudeAIMcpConfigsIfEligible().then(configs => {
       const {
         allowed,
         blocked
@@ -2023,7 +2028,7 @@ async function run(): Promise<CommanderCommand> {
 
     // Parse CLI agents if provided via --agents flag
     let cliAgents: typeof agentDefinitionsResult.activeAgents = [];
-    if (agentsJson) {
+    if (!isSafeMode() && agentsJson) {
       try {
         const parsedAgents = safeParseJSON(agentsJson);
         if (parsedAgents) {
@@ -2481,7 +2486,7 @@ async function run(): Promise<CommanderCommand> {
     // are install/upgrade bookkeeping that scripted calls don't need —
     // the next interactive session will reconcile. The await here was
     // blocking -p on a marketplace round-trip.
-    if (isBareMode()) {
+    if (isBareMode() || isSafeMode()) {
       // skip — no-op
     } else if (isNonInteractiveSession) {
       // In headless mode, await to ensure plugin sync completes before CLI exits

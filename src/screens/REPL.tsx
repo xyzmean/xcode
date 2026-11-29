@@ -33,7 +33,7 @@ import { updateLastInteractionTime, getLastInteractionTime, getOriginalCwd, getP
 import { asSessionId, asAgentId } from '../types/ids.js';
 import { logForDebugging } from '../utils/debug.js';
 import { QueryGuard } from '../utils/QueryGuard.js';
-import { isEnvTruthy } from '../utils/envUtils.js';
+import { isEnvTruthy, isSafeMode } from '../utils/envUtils.js';
 import { formatTokens, truncateToWidth } from '../utils/format.js';
 import { consumeEarlyInput } from '../utils/earlyInput.js';
 import { setMemberActive } from '../utils/swarm/teamHelpers.js';
@@ -783,7 +783,7 @@ export function REPL({
 
   // Initialize plugin management
   useManagePlugins({
-    enabled: !isRemoteSession
+    enabled: !isRemoteSession && !isSafeMode()
   });
   const tasksV2 = useTasksV2WithCollapseEffect();
 
@@ -796,7 +796,7 @@ export function REPL({
   // This ensures that plugin installations from repository and user settings only
   // happen after explicit user consent to trust the current working directory.
   useEffect(() => {
-    if (isRemoteSession) return;
+    if (isRemoteSession || isSafeMode()) return;
     void performStartupChecks(setAppState);
   }, [setAppState, isRemoteSession]);
 

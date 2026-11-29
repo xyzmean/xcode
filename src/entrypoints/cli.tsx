@@ -235,6 +235,13 @@ async function main(): Promise<void> {
     process.env.CLAUDE_CODE_SIMPLE = '1';
   }
 
+  const endOfOptions = args.indexOf('--');
+  const startupOptions = endOfOptions === -1 ? args : args.slice(0, endOfOptions);
+  if (startupOptions.includes('--safe-mode')) {
+    const { enableSafeMode } = await import('../utils/envUtils.js');
+    enableSafeMode();
+  }
+
   // No special flags detected, load and run the full CLI
   const {
     startCapturingEarlyInput

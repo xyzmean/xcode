@@ -160,7 +160,7 @@ import {
 } from './hooks/sessionHooks.js'
 import type { AppState } from '../state/AppState.js'
 import { jsonStringify, jsonParse } from './slowOperations.js'
-import { isEnvTruthy } from './envUtils.js'
+import { isEnvTruthy, isSafeMode } from './envUtils.js'
 import { errorMessage, getErrnoCode } from './errors.js'
 
 const TOOL_HOOK_EXECUTION_TIMEOUT_MS = 10 * 60 * 1000
@@ -1568,7 +1568,7 @@ function getHooksConfig(
   // plugin-provided agents' frontmatter hooks, which is too broad.
   // Also skip if appState not provided (for backwards compatibility)
   if (!managedOnly && appState !== undefined) {
-    const sessionHooks = getSessionHooks(appState, sessionId, hookEvent).get(
+    const sessionHooks = isSafeMode() ? undefined : getSessionHooks(appState, sessionId, hookEvent).get(
       hookEvent,
     )
     if (sessionHooks) {
@@ -4797,7 +4797,7 @@ export async function executeStatusLineCommand(
   // When disableAllHooks is set in non-managed settings, only managed statusLine runs
   // (non-managed settings cannot disable managed commands, but non-managed commands are disabled)
   let statusLine
-  if (shouldAllowManagedHooksOnly()) {
+  if (isSafeMode() || shouldAllowManagedHooksOnly()) {
     statusLine = getSettingsForSource('policySettings')?.statusLine
   } else {
     statusLine = getSettings_DEPRECATED()?.statusLine
@@ -4887,7 +4887,7 @@ export async function executeFileSuggestionCommand(
   // When disableAllHooks is set in non-managed settings, only managed fileSuggestion runs
   // (non-managed settings cannot disable managed commands, but non-managed commands are disabled)
   let fileSuggestion
-  if (shouldAllowManagedHooksOnly()) {
+  if (isSafeMode() || shouldAllowManagedHooksOnly()) {
     fileSuggestion = getSettingsForSource('policySettings')?.fileSuggestion
   } else {
     fileSuggestion = getSettings_DEPRECATED()?.fileSuggestion

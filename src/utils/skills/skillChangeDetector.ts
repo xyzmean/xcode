@@ -20,6 +20,7 @@ import {
 import { resetSentSkillNames } from '../attachments.js'
 import { registerCleanup } from '../cleanupRegistry.js'
 import { logForDebugging } from '../debug.js'
+import { isSafeMode } from '../envUtils.js'
 import { getFsImplementation } from '../fsOperations.js'
 import { executeConfigChangeHooks, hasBlockingResult } from '../hooks.js'
 import { createSignal } from '../signal.js'
@@ -86,7 +87,7 @@ let testOverrides: {
  * Initialize file watching for skill directories
  */
 export async function initialize(): Promise<void> {
-  if (initialized || disposed) return
+  if (initialized || disposed || isSafeMode()) return
   initialized = true
 
   // Register callback for when dynamic skills are loaded (only once)

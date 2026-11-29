@@ -1,6 +1,7 @@
 import figures from 'figures'
 import memoize from 'lodash-es/memoize.js'
 import { getOutputStyleDirStyles } from '../outputStyles/loadOutputStylesDir.js'
+import { isSafeMode } from '../utils/envUtils.js'
 import type { OutputStyle } from '../utils/config.js'
 import { getCwd } from '../utils/cwd.js'
 import { logForDebugging } from '../utils/debug.js'
@@ -137,6 +138,7 @@ ${EXPLANATORY_FEATURE_PROMPT}`,
 export const getAllOutputStyles = memoize(async function getAllOutputStyles(
   cwd: string,
 ): Promise<{ [styleName: string]: OutputStyleConfig | null }> {
+  if (isSafeMode()) return { ...OUTPUT_STYLE_CONFIG }
   const customStyles = await getOutputStyleDirStyles(cwd)
   const pluginStyles = await loadPluginOutputStyles()
 

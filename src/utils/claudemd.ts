@@ -56,7 +56,7 @@ import {
 } from './config.js'
 import { logForDebugging } from './debug.js'
 import { logForDiagnosticsNoPII } from './diagLogs.js'
-import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
+import { getClaudeConfigHomeDir, isEnvTruthy, isSafeMode } from './envUtils.js'
 import { getErrnoCode } from './errors.js'
 import { normalizePathForComparison } from './file.js'
 import { cacheKeys, type FileStateCache } from './fileStateCache.js'
@@ -814,6 +814,7 @@ async function processProjectInstructionFiles(
 
 export const getMemoryFiles = memoize(
   async (forceIncludeExternal: boolean = false): Promise<MemoryFileInfo[]> => {
+    if (isSafeMode()) return []
     const startTime = Date.now()
     logForDiagnosticsNoPII('info', 'memory_files_started')
 
@@ -1203,6 +1204,7 @@ export async function getManagedAndUserConditionalRules(
   targetPath: string,
   processedPaths: Set<string>,
 ): Promise<MemoryFileInfo[]> {
+  if (isSafeMode()) return []
   const result: MemoryFileInfo[] = []
 
   // Process Managed conditional .claude/rules/*.md files
@@ -1248,6 +1250,7 @@ export async function getMemoryFilesForNestedDirectory(
   targetPath: string,
   processedPaths: Set<string>,
 ): Promise<MemoryFileInfo[]> {
+  if (isSafeMode()) return []
   const result: MemoryFileInfo[] = []
 
   if (isSettingSourceEnabled('projectSettings')) {
@@ -1312,6 +1315,7 @@ export async function getConditionalRulesForCwdLevelDirectory(
   targetPath: string,
   processedPaths: Set<string>,
 ): Promise<MemoryFileInfo[]> {
+  if (isSafeMode()) return []
   const rulesDir = join(dir, '.claude', 'rules')
   return processConditionedMdRules(
     targetPath,

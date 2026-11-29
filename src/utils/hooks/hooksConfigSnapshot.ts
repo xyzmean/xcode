@@ -1,4 +1,5 @@
 import { resetSdkInitState } from '../../bootstrap/state.js'
+import { isSafeMode } from '../envUtils.js'
 import { isRestrictedToPluginOnly } from '../settings/pluginOnlyPolicy.js'
 // Import as module object so spyOn works in tests (direct imports bypass spies)
 import * as settingsModule from '../settings/settings.js'
@@ -24,8 +25,8 @@ function getHooksFromAllowedSources(): HooksSettings {
   }
 
   // If allowManagedHooksOnly is set in managed settings, only use managed hooks
-  if (policySettings?.allowManagedHooksOnly === true) {
-    return policySettings.hooks ?? {}
+  if (isSafeMode() || policySettings?.allowManagedHooksOnly === true) {
+    return policySettings?.hooks ?? {}
   }
 
   // strictPluginOnlyCustomization: block user/project/local settings hooks.
@@ -64,6 +65,9 @@ export function shouldAllowManagedHooksOnly(): boolean {
   if (policySettings?.allowManagedHooksOnly === true) {
     return true
   }
+  // In safe mode the plugin registration path admits only built-in and
+  // verified managed hooks. User settings cannot turn that policy off.
+  if (isSafeMode()) return false
   // If disableAllHooks is set but NOT from managed settings,
   // treat as managed-only (non-managed hooks disabled, managed hooks still run)
   if (

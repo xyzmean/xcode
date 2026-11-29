@@ -13,6 +13,7 @@ import { logEvent } from '../../services/analytics/index.js'
 import { registerCleanup } from '../cleanupRegistry.js'
 import { logForDebugging } from '../debug.js'
 import { withDiagnosticsTiming } from '../diagLogs.js'
+import { isSafeMode } from '../envUtils.js'
 import { getFsImplementation } from '../fsOperations.js'
 import { logError } from '../log.js'
 import {
@@ -41,6 +42,7 @@ import { syncMarketplacesToZipCache } from './zipCacheAdapters.js'
  * @returns true if any plugins were installed (caller should refresh MCP)
  */
 export async function installPluginsForHeadless(): Promise<boolean> {
+  if (isSafeMode()) return false
   const zipCacheMode = isPluginZipCacheEnabled()
   logForDebugging(
     `installPluginsForHeadless: starting${zipCacheMode ? ' (zip cache mode)' : ''}`,

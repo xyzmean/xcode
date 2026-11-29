@@ -3,6 +3,7 @@ import { feature } from 'bun:bundle';
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import useStdin from '../../ink/hooks/use-stdin.js';
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js';
+import { isSafeMode } from '../../utils/envUtils.js';
 import { getSystemThemeName, type SystemTheme } from '../../utils/systemTheme.js';
 import type { ThemeName, ThemeSetting } from '../../utils/theme.js';
 type ThemeContextValue = {
@@ -32,7 +33,7 @@ type Props = {
   onThemeSave?: (setting: ThemeSetting) => void;
 };
 function defaultInitialTheme(): ThemeSetting {
-  return getGlobalConfig().theme;
+  return isSafeMode() ? DEFAULT_THEME : getGlobalConfig().theme;
 }
 function defaultSaveTheme(setting: ThemeSetting): void {
   saveGlobalConfig(current => ({

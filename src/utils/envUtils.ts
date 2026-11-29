@@ -36,6 +36,19 @@ export function isEnvTruthy(envVar: string | boolean | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes(normalizedValue)
 }
 
+// Read the launcher environment once. Workspace settings apply their own
+// environment later and must not be able to turn troubleshooting mode off.
+let safeModeLatched = isEnvTruthy(process.env.CLAUDE_CODE_SAFE_MODE)
+
+export function enableSafeMode(): void {
+  safeModeLatched = true
+  process.env.CLAUDE_CODE_SAFE_MODE = '1'
+}
+
+export function isSafeMode(): boolean {
+  return safeModeLatched
+}
+
 export function isEnvDefinedFalsy(
   envVar: string | boolean | undefined,
 ): boolean {

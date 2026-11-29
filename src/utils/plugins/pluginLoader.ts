@@ -32,8 +32,11 @@
  * - Error collection and reporting
  */
 
+import { createHash } from 'crypto'
+import { createReadStream } from 'fs'
 import {
   copyFile,
+  lstat,
   readdir,
   readFile,
   readlink,
@@ -45,7 +48,15 @@ import {
   symlink,
 } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
-import { basename, dirname, join, relative, resolve, sep } from 'path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'path'
 import { getInlinePlugins } from '../../bootstrap/state.js'
 import {
   BUILTIN_MARKETPLACE_NAME,
@@ -59,7 +70,7 @@ import type {
   PluginManifest,
 } from '../../types/plugin.js'
 import { logForDebugging } from '../debug.js'
-import { isEnvTruthy } from '../envUtils.js'
+import { isEnvTruthy, isSafeMode } from '../envUtils.js'
 import {
   errorMessage,
   getErrnoPath,
@@ -73,7 +84,10 @@ import { getFsImplementation } from '../fsOperations.js'
 import { gitExe } from '../git.js'
 import { lazySchema } from '../lazySchema.js'
 import { logError } from '../log.js'
-import { getSettings_DEPRECATED } from '../settings/settings.js'
+import {
+  getSettings_DEPRECATED,
+  getSettingsForSource,
+} from '../settings/settings.js'
 import {
   clearPluginSettingsBase,
   getPluginSettingsBase,
@@ -105,13 +119,16 @@ import { getPluginSeedDirs, getPluginsDirectory } from './pluginDirectories.js'
 import { parsePluginIdentifier } from './pluginIdentifier.js'
 import { validatePathWithinBase } from './pluginInstallationHelpers.js'
 import { calculatePluginVersion } from './pluginVersioning.js'
+import { diffMarketplaces } from './reconciler.js'
 import {
   type CommandMetadata,
   PluginHooksSchema,
   PluginIdSchema,
   PluginManifestSchema,
   type PluginMarketplaceEntry,
+  PluginMarketplaceSchema,
   type PluginSource,
+  validateOfficialNameSource,
 } from './schemas.js'
 import {
   convertDirectoryToZipInPlace,
@@ -3094,6 +3111,9 @@ export function mergePluginSources(sources: {
  *   - errors: Array of loading errors with source information
  */
 export const loadAllPlugins = memoize(async (): Promise<PluginLoadResult> => {
+  if (isSafeMode()) {
+    return { enabled: [], disabled: [], errors: [] }
+  }
   const result = await assemblePluginLoadResult(() =>
     loadPluginsFromMarketplaces({ cacheOnly: false }),
   )
@@ -3103,9 +3123,9 @@ export const loadAllPlugins = memoize(async (): Promise<PluginLoadResult> => {
   // getAgentDefinitionsWithOverrides() — which now call
   // loadAllPluginsCacheOnly — see just-cloned plugins instead of reading
   // an installed_plugins.json that nothing writes mid-session.
-  loadAllPluginsCacheOnly.cache?.set(undefined, Promise.resolve(result))
+  loadAllPluginsCacheOnly.cache?.set(false, Promise.resolve(result))
   return result
-})
+}, isSafeMode)
 
 /**
  * Cache-only variant of loadAllPlugins.
@@ -3136,6 +3156,9 @@ export const loadAllPlugins = memoize(async (): Promise<PluginLoadResult> => {
  */
 export const loadAllPluginsCacheOnly = memoize(
   async (): Promise<PluginLoadResult> => {
+    if (isSafeMode()) {
+      return { enabled: [], disabled: [], errors: [] }
+    }
     if (isEnvTruthy(process.env.CLAUDE_CODE_SYNC_PLUGIN_INSTALL)) {
       return loadAllPlugins()
     }
@@ -3143,7 +3166,235 @@ export const loadAllPluginsCacheOnly = memoize(
       loadPluginsFromMarketplaces({ cacheOnly: true }),
     )
   },
+  isSafeMode,
 )
+
+export type PluginHookSource = Pick<
+  LoadedPlugin,
+  'name' | 'path' | 'source' | 'hooksConfig'
+>
+
+async function hashPluginFile(path: string): Promise<string> {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(path)) hash.update(chunk)
+  return hash.digest('hex')
+}
+
+/** Compare a directory cache to its policy-selected local source without following links. */
+async function matchesLocalPluginCache(
+  source: string,
+  cache: string,
+  root = true,
+): Promise<boolean> {
+  const [sourceEntries, cacheEntries] = await Promise.all([
+    readdir(source, { withFileTypes: true }),
+    readdir(cache, { withFileTypes: true }),
+  ])
+  // The normal cache installer strips the top-level .git entry.
+  const entries = root
+    ? sourceEntries.filter(entry => entry.name !== '.git')
+    : sourceEntries
+  if (entries.length !== cacheEntries.length) return false
+  const cachedByName = new Map(cacheEntries.map(entry => [entry.name, entry]))
+  for (const entry of entries) {
+    const cached = cachedByName.get(entry.name)
+    const sourcePath = join(source, entry.name)
+    const cachedPath = join(cache, entry.name)
+    if (entry.isDirectory() && cached?.isDirectory()) {
+      if (!(await matchesLocalPluginCache(sourcePath, cachedPath, false))) {
+        return false
+      }
+    } else if (entry.isFile() && cached?.isFile()) {
+      const [original, copy] = await Promise.all([
+        hashPluginFile(sourcePath),
+        hashPluginFile(cachedPath),
+      ])
+      if (original !== copy) return false
+    } else {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Read only hooks, not the normal plugin components/settings/dependency pipeline.
+ * Use the policy-selected source; never execute from the user-writable cache.
+ */
+async function readSafeModePluginHooks(
+  path: string,
+  pluginId: string,
+  entry: PluginMarketplaceEntry,
+): Promise<PluginHookSource> {
+  const manifestPath = join(path, '.claude-plugin', 'plugin.json')
+  const hasManifest = await pathExists(manifestPath)
+  const manifest = await loadPluginManifest(manifestPath, entry.name, pluginId)
+  if (manifest.name !== entry.name) {
+    throw new Error('Cached manifest name does not match the policy plugin ID')
+  }
+
+  let hooksConfig: HooksSettings | undefined
+  const standardHooksPath = join(path, 'hooks', 'hooks.json')
+  const seen = new Set<string>()
+  if (await pathExists(standardHooksPath)) {
+    hooksConfig = await loadPluginHooks(standardHooksPath, entry.name)
+    seen.add(standardHooksPath)
+  }
+  const hookSpecs = Array.isArray(manifest.hooks)
+    ? manifest.hooks
+    : manifest.hooks === undefined
+      ? []
+      : [manifest.hooks]
+  for (const spec of hookSpecs) {
+    if (typeof spec === 'string') {
+      const hookPath = validatePathWithinBase(path, spec)
+      if (
+        !(await lstat(hookPath)).isFile() ||
+        (await realpath(hookPath)) !== hookPath
+      ) {
+        throw new Error('Manifest hooks must be regular files inside the plugin')
+      }
+      if (seen.has(hookPath)) continue
+      hooksConfig = mergeHooksSettings(
+        hooksConfig,
+        await loadPluginHooks(hookPath, entry.name),
+      )
+      seen.add(hookPath)
+    } else {
+      hooksConfig = mergeHooksSettings(hooksConfig, spec)
+    }
+  }
+  if (entry.hooks) {
+    if (hasManifest && !entry.strict) {
+      throw new Error('Plugin manifest conflicts with marketplace hooks')
+    }
+    hooksConfig = { ...hooksConfig, ...(entry.hooks as HooksSettings) }
+  }
+  return { name: entry.name, path, source: pluginId, hooksConfig }
+}
+
+/**
+ * The safe-mode exception is hook-only. A marketplace name is not provenance:
+ * bind it to an explicit managed source, then verify the exact installed plugin
+ * against that source. Remote artifacts have no verifiable local origin in the
+ * install registry; do not use them or try to repair/reinstall a cache miss.
+ */
+export async function loadSafeModeManagedPluginHooks(): Promise<PluginHookSource[]> {
+  const policy = getSettingsForSource('policySettings')
+  const ids = Object.entries(policy?.enabledPlugins ?? {}).flatMap(
+    ([id, enabled]) =>
+      enabled === true &&
+      PluginIdSchema().safeParse(id).success &&
+      parsePluginIdentifier(id).marketplace !== BUILTIN_MARKETPLACE_NAME
+        ? [id]
+        : [],
+  )
+  if (ids.length === 0) return []
+
+  const marketplaces = await loadKnownMarketplacesConfigSafe()
+  const installed = getInMemoryInstalledPlugins().plugins
+  const plugins: PluginHookSource[] = []
+  for (const id of ids) {
+    try {
+      const { name, marketplace } = parsePluginIdentifier(id)
+      if (!marketplace) continue
+      const declared = policy?.extraKnownMarketplaces?.[marketplace]
+      const registered = marketplaces[marketplace]
+      if (
+        !declared ||
+        !registered ||
+        !isSourceAllowedByPolicy(registered.source) ||
+        validateOfficialNameSource(marketplace, registered.source)
+      ) {
+        throw new Error('Missing or disallowed managed marketplace provenance')
+      }
+      const source = declared.source
+      if (
+        (source.source !== 'directory' && source.source !== 'file') ||
+        !isAbsolute(source.path)
+      ) {
+        throw new Error('Marketplace source is not a verifiable absolute local path')
+      }
+      const { upToDate } = diffMarketplaces({ [marketplace]: declared }, marketplaces)
+      if (!upToDate.includes(marketplace)) {
+        throw new Error('Registered marketplace source does not match policy')
+      }
+      const catalogPath =
+        source.source === 'directory'
+          ? join(source.path, '.claude-plugin', 'marketplace.json')
+          : source.path
+      const marketplaceDir = await realpath(
+        source.source === 'directory'
+          ? source.path
+          : dirname(dirname(source.path)),
+      )
+      const canonicalCatalog = join(
+        marketplaceDir,
+        '.claude-plugin',
+        'marketplace.json',
+      )
+      if (
+        !isAbsolute(registered.installLocation) ||
+        (await realpath(registered.installLocation)) !== marketplaceDir ||
+        (await realpath(catalogPath)) !== canonicalCatalog ||
+        !(await lstat(canonicalCatalog)).isFile()
+      ) {
+        throw new Error('Marketplace cache does not match its policy-selected location')
+      }
+      const catalog = PluginMarketplaceSchema().parse(
+        jsonParse(await readFile(canonicalCatalog, 'utf-8')),
+      )
+      const entries = catalog.plugins.filter(entry => entry.name === name)
+      const entry = entries.length === 1 ? entries[0] : undefined
+      if (
+        catalog.name !== marketplace ||
+        !entry ||
+        typeof entry.source !== 'string'
+      ) {
+        throw new Error('Catalog lacks an unambiguous local entry for this plugin ID')
+      }
+      const pluginPath = validatePathWithinBase(marketplaceDir, entry.source)
+      const installs = installed[id]?.filter(install => install.scope === 'managed')
+      const install = installs?.length === 1 ? installs[0] : undefined
+      if (
+        !install?.version ||
+        !/^[a-zA-Z0-9_.-]+$/.test(install.version) ||
+        install.version === '.' ||
+        install.version === '..'
+      ) {
+        throw new Error('No verified managed versioned cache entry')
+      }
+      const pluginsDir = getPluginsDirectory()
+      const expectedPath = getVersionedCachePathIn(pluginsDir, id, install.version)
+      if (
+        !isAbsolute(install.installPath) ||
+        resolve(install.installPath) !== expectedPath
+      ) {
+        throw new Error('Managed install is not a directory in the primary plugin cache')
+      }
+      const cachePath = join(
+        await realpath(pluginsDir),
+        relative(pluginsDir, expectedPath),
+      )
+      if (
+        (await realpath(pluginPath)) !== pluginPath ||
+        (await realpath(cachePath)) !== cachePath ||
+        !(await matchesLocalPluginCache(pluginPath, cachePath))
+      ) {
+        throw new Error('Managed cache contents do not match the policy-selected plugin')
+      }
+      // The cache proves this plugin is already installed, but a mutable copy
+      // is not a safe execution root after verification. Use the policy source.
+      const plugin = await readSafeModePluginHooks(pluginPath, id, entry)
+      if (plugin.hooksConfig) plugins.push(plugin)
+    } catch (error) {
+      logForDebugging(`Safe mode: skipped managed plugin hooks for ${id}: ${errorMessage(error)}`, {
+        level: 'warn',
+      })
+    }
+  }
+  return plugins
+}
 
 /**
  * Shared body of loadAllPlugins and loadAllPluginsCacheOnly.

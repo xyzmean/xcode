@@ -8,7 +8,7 @@ import {
 import { getClaudeAIOAuthTokens } from 'src/utils/auth.js'
 import { getGlobalConfig, saveGlobalConfig } from 'src/utils/config.js'
 import { logForDebugging } from 'src/utils/debug.js'
-import { isEnvDefinedFalsy } from 'src/utils/envUtils.js'
+import { isEnvDefinedFalsy, isSafeMode } from 'src/utils/envUtils.js'
 import { isOpenAIProviderActive } from 'src/utils/model/openaiModels.js'
 import { clearMcpAuthCache } from './client.js'
 import { normalizeNameForMCP } from './normalization.js'
@@ -39,7 +39,7 @@ const MCP_SERVERS_BETA_HEADER = 'mcp-servers-2025-12-04'
  */
 export const fetchClaudeAIMcpConfigsIfEligible = memoize(
   async (): Promise<Record<string, ScopedMcpServerConfig>> => {
-    if (isOpenAIProviderActive()) return {}
+    if (isSafeMode() || isOpenAIProviderActive()) return {}
 
     try {
       if (isEnvDefinedFalsy(process.env.ENABLE_CLAUDEAI_MCP_SERVERS)) {

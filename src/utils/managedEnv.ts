@@ -85,9 +85,11 @@ function withoutCcdSpawnEnvKeys(
 function filterSettingsEnv(
   env: Record<string, string> | undefined,
 ): Record<string, string> {
-  return withoutCcdSpawnEnvKeys(
+  const filtered = withoutCcdSpawnEnvKeys(
     withoutHostManagedProviderVars(withoutSSHTunnelVars(env)),
   )
+  // A launcher-owned switch: settings must not change it in spawned processes.
+  return Object.fromEntries(Object.entries(filtered).filter(([key]) => key.toUpperCase() !== 'CLAUDE_CODE_SAFE_MODE'))
 }
 
 /**

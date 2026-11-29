@@ -5,8 +5,9 @@ import {
   getRegisteredHooks,
   registerHookCallbacks,
 } from '../../bootstrap/state.js'
-import type { LoadedPlugin } from '../../types/plugin.js'
+import { getBuiltinPlugins } from '../../plugins/builtinPlugins.js'
 import { logForDebugging } from '../debug.js'
+import { isSafeMode } from '../envUtils.js'
 import { settingsChangeDetector } from '../settings/changeDetector.js'
 import {
   getSettings_DEPRECATED,
@@ -14,19 +15,37 @@ import {
 } from '../settings/settings.js'
 import type { PluginHookMatcher } from '../settings/types.js'
 import { jsonStringify } from '../slowOperations.js'
-import { clearPluginCache, loadAllPluginsCacheOnly } from './pluginLoader.js'
+import {
+  clearPluginCache,
+  loadAllPluginsCacheOnly,
+  loadSafeModeManagedPluginHooks,
+  type PluginHookSource,
+} from './pluginLoader.js'
 
 // Track if hot reload subscription is set up
 let hotReloadSubscribed = false
 
 // Snapshot of enabledPlugins for change detection in hot reload
 let lastPluginSettingsSnapshot: string | undefined
+let pluginHookGeneration = 0
+
+async function getPluginHookSources(
+  safeMode: boolean,
+): Promise<PluginHookSource[]> {
+  if (safeMode) {
+    // Built-ins are shipped code, not local or marketplace plugins. Use their
+    // registry directly; the ordinary plugin loader is intentionally empty.
+    const managed = await loadSafeModeManagedPluginHooks()
+    return [...getBuiltinPlugins().enabled, ...managed]
+  }
+  return (await loadAllPluginsCacheOnly()).enabled
+}
 
 /**
  * Convert plugin hooks configuration to native matchers with plugin context
  */
 function convertPluginHooksToMatchers(
-  plugin: LoadedPlugin,
+  plugin: PluginHookSource,
 ): Record<HookEvent, PluginHookMatcher[]> {
   const pluginMatchers: Record<HookEvent, PluginHookMatcher[]> = {
     PreToolUse: [],
@@ -95,7 +114,16 @@ function convertPluginHooksToMatchers(
  * Load and register hooks from all enabled plugins
  */
 export const loadPluginHooks = memoize(async (): Promise<void> => {
-  const { enabled } = await loadAllPluginsCacheOnly()
+  const safeMode = isSafeMode()
+  const generation = pluginHookGeneration
+  const enabled = await getPluginHookSources(safeMode)
+  if (
+    safeMode !== isSafeMode() ||
+    (safeMode && generation !== pluginHookGeneration)
+  ) {
+    // Do not publish a load invalidated by a concurrent managed policy change.
+    return
+  }
   const allPluginHooks: Record<HookEvent, PluginHookMatcher[]> = {
     PreToolUse: [],
     PostToolUse: [],
@@ -166,7 +194,7 @@ export const loadPluginHooks = memoize(async (): Promise<void> => {
   logForDebugging(
     `Registered ${totalHooks} hooks from ${enabled.length} plugins`,
   )
-})
+}, isSafeMode)
 
 export function clearPluginHookCache(): void {
   // Only invalidate the memoize — do NOT wipe STATE.registeredHooks here.
@@ -175,6 +203,7 @@ export function clearPluginHookCache(): void {
   // (gh-29767). The clear now lives inside loadPluginHooks() as an atomic
   // clear-then-register, so old hooks stay valid until the fresh load swaps
   // them out.
+  pluginHookGeneration++
   loadPluginHooks.cache?.clear?.()
 }
 
@@ -192,8 +221,19 @@ export async function pruneRemovedPluginHooks(): Promise<void> {
   // Early return when nothing to prune — avoids seeding the loadAllPluginsCacheOnly
   // memoize in test/preload.ts beforeEach (which clears registeredHooks).
   if (!getRegisteredHooks()) return
-  const { enabled } = await loadAllPluginsCacheOnly()
+  const safeMode = isSafeMode()
+  const generation = pluginHookGeneration
+  const enabled = await getPluginHookSources(safeMode)
+  if (
+    safeMode !== isSafeMode() ||
+    (safeMode && generation !== pluginHookGeneration)
+  ) {
+    return
+  }
   const enabledRoots = new Set(enabled.map(p => p.path))
+  const safeModeRootsById = safeMode
+    ? new Map(enabled.map(p => [p.source, p.path]))
+    : undefined
 
   // Re-read after the await: a concurrent loadPluginHooks() (hot-reload)
   // could have swapped STATE.registeredHooks during the gap. Holding the
@@ -209,7 +249,10 @@ export async function pruneRemovedPluginHooks(): Promise<void> {
   for (const [event, matchers] of Object.entries(current)) {
     const kept = matchers.filter(
       (m): m is PluginHookMatcher =>
-        'pluginRoot' in m && enabledRoots.has(m.pluginRoot),
+        'pluginRoot' in m &&
+        (safeModeRootsById
+          ? safeModeRootsById.get(m.pluginId) === m.pluginRoot
+          : enabledRoots.has(m.pluginRoot)),
     )
     if (kept.length > 0) survivors[event as HookEvent] = kept
   }
@@ -243,18 +286,20 @@ export function resetHotReloadState(): void {
 // Exported for testing — the listener at setupPluginHookHotReload uses this
 // for change detection; tests verify it diffs on the fields that matter.
 export function getPluginAffectingSettingsSnapshot(): string {
-  const merged = getSettings_DEPRECATED()
-  const policy = getSettingsForSource('policySettings')
+  const safeMode = isSafeMode()
+  const settings = getSettingsForSource('policySettings')
+  const enabledSettings = safeMode ? settings : getSettings_DEPRECATED()
   // Key-sort the two Record fields so insertion order doesn't flap the hash.
   // Array fields (strictKnownMarketplaces, blockedMarketplaces) have
   // schema-stable order.
   const sortKeys = <T extends Record<string, unknown>>(o: T | undefined) =>
     o ? Object.fromEntries(Object.entries(o).sort()) : {}
   return jsonStringify({
-    enabledPlugins: sortKeys(merged.enabledPlugins),
-    extraKnownMarketplaces: sortKeys(merged.extraKnownMarketplaces),
-    strictKnownMarketplaces: policy?.strictKnownMarketplaces ?? [],
-    blockedMarketplaces: policy?.blockedMarketplaces ?? [],
+    enabledPlugins: sortKeys(enabledSettings?.enabledPlugins),
+    extraKnownMarketplaces: sortKeys(enabledSettings?.extraKnownMarketplaces),
+    // An absent allowlist allows all, but [] denies all.
+    strictKnownMarketplaces: settings?.strictKnownMarketplaces ?? null,
+    blockedMarketplaces: settings?.blockedMarketplaces ?? [],
   })
 }
 
@@ -291,6 +336,9 @@ export function setupPluginHookHotReload(): void {
       // Clear all plugin-related caches
       clearPluginCache('loadPluginHooks: plugin-affecting settings changed')
       clearPluginHookCache()
+      // A policy revocation must not leave old hooks active while the new
+      // safe-mode selection is being verified on disk.
+      if (isSafeMode()) clearRegisteredPluginHooks()
 
       // Reload hooks (fire-and-forget, don't block)
       void loadPluginHooks()

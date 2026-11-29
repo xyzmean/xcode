@@ -324,6 +324,7 @@ import { getCommands, getMcpSkillCommands, getSkillToolCommands } from '../comma
 import {
   isBareMode,
   isEnvTruthy,
+  isSafeMode,
   isEnvDefinedFalsy,
 } from '../utils/envUtils.js'
 import { installPluginsForHeadless } from '../utils/plugins/headlessPluginInstall.js'
@@ -1776,7 +1777,7 @@ function runHeadlessStreaming(
   let pluginInstallPromise: Promise<void> | null = null
   // --bare / SIMPLE: skip plugin install. Scripted calls don't add plugins
   // mid-session; the next interactive run reconciles.
-  if (!isBareMode()) {
+  if (!isBareMode() && !isSafeMode()) {
     if (isEnvTruthy(process.env.CLAUDE_CODE_SYNC_PLUGIN_INSTALL)) {
       pluginInstallPromise = installPluginsAndApplyMcpInBackground()
     } else {
@@ -2891,6 +2892,7 @@ function runHeadlessStreaming(
           // SDK MCP server names from the initialize message
           // Populated by both browser and ProcessTransport sessions
           if (
+            !isSafeMode() &&
             (!initialized || !localSdk) &&
             message.request.sdkMcpServers &&
             message.request.sdkMcpServers.length > 0
@@ -3083,6 +3085,10 @@ function runHeadlessStreaming(
           }
           sendControlResponseSuccess(message)
         } else if (message.request.subtype === 'mcp_set_servers') {
+          if (isSafeMode()) {
+            sendControlResponseError(message, 'MCP servers are disabled in safe mode.')
+            continue
+          }
           const { response, sdkServersChanged } = await applyMcpServerChanges(
             message.request.servers,
           )
@@ -4322,7 +4328,7 @@ async function handleInitializeRequest(
       options.appendSystemPrompt = request.appendSystemPrompt
     }
     // Merge agents from stdin to avoid ARG_MAX limits
-    if (request.agents) {
+    if (!isSafeMode() && request.agents) {
       const stdinAgents = parseAgentsFromJson(request.agents, 'flagSettings')
       agents.push(...stdinAgents)
     }
@@ -4383,7 +4389,7 @@ async function handleInitializeRequest(
   const availableOutputStyles = await getAllOutputStyles(getCwd())
 
   const authMethod = getOpenAIAuthMethod()
-  if (!initialized && request.hooks) {
+  if (!initialized && !isSafeMode() && request.hooks) {
     const hooks: Partial<Record<HookEvent, HookCallbackMatcher[]>> = {}
     for (const [event, matchers] of Object.entries(request.hooks)) {
       hooks[event as HookEvent] = matchers.map(matcher => {

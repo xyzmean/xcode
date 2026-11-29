@@ -64,7 +64,7 @@ import {
 import { registerCleanup } from '../../utils/cleanupRegistry.js'
 import { detectCodeIndexingFromMcpServerName } from '../../utils/codeIndexing.js'
 import { logForDebugging } from '../../utils/debug.js'
-import { isEnvDefinedFalsy, isEnvTruthy } from '../../utils/envUtils.js'
+import { isEnvDefinedFalsy, isEnvTruthy, isSafeMode } from '../../utils/envUtils.js'
 import {
   errorMessage,
   TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -609,6 +609,7 @@ export const connectToServer = memoize(
       wsIdeCount: number
     },
   ): Promise<MCPServerConnection> => {
+    if (isSafeMode()) return { name, type: 'disabled', config: serverRef }
     const connectStartTime = Date.now()
     let inProcessServer:
       | { connect(t: Transport): Promise<void>; close(): Promise<void> }
