@@ -55,6 +55,7 @@ import {
   notifySessionStateChanged,
   notifySessionMetadataChanged,
   setPermissionModeChangedListener,
+  setSessionStateChangedListener,
   type RequiresActionDetails,
   type SessionExternalMetadata,
 } from 'src/utils/sessionState.js'
@@ -129,6 +130,7 @@ import type {
   SDKControlReloadPluginsResponse,
 } from 'src/entrypoints/sdk/controlTypes.js'
 import type { PermissionMode as InternalPermissionMode } from 'src/types/permissions.js'
+import { toExternalPermissionMode } from 'src/utils/permissions/PermissionMode.js'
 import { cwd } from 'process'
 import { getCwd } from 'src/utils/cwd.js'
 import omit from 'lodash-es/omit.js'
@@ -981,6 +983,7 @@ function runHeadlessStreaming(
   agents: AgentDefinition[],
   options: {
     verbose: boolean | undefined
+    outputFormat: string | undefined
     jsonSchema: Record<string, unknown> | undefined
     permissionPromptToolName: string | undefined
     allowedTools: string[] | undefined
@@ -1016,6 +1019,47 @@ function runHeadlessStreaming(
   let abortController: AbortController | undefined
   // Same queue sendRequest() enqueues to — one FIFO for everything.
   const output = structuredIO.outbound
+  const localSdk =
+    !(structuredIO instanceof RemoteIO) &&
+    !getIsRemoteMode() &&
+    !isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+  const emitSessionState = isEnvTruthy(
+    process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS,
+  )
+  const sdkReadsSessionState = isEnvTruthy(
+    process.env.CLAUDE_CODE_SDK_READS_SESSION_STATE,
+  )
+  const streamSessionState =
+    localSdk &&
+    options.outputFormat === 'stream-json' &&
+    (emitSessionState || sdkReadsSessionState)
+
+  const flushSdkEvents = () => {
+    for (const event of drainSdkEvents()) {
+      // Local stdio streams these synchronously, not again when a turn yields.
+      if (streamSessionState && event.subtype === 'session_state_changed') {
+        continue
+      }
+      output.enqueue(event)
+    }
+  }
+
+  if (streamSessionState) {
+    setSessionStateChangedListener(state => {
+      // A permission prompt can suspend the generator indefinitely. Publish
+      // before its control_request instead of waiting for the next yield.
+      flushSdkEvents()
+      output.enqueue({
+        type: 'system',
+        subtype: 'session_state_changed',
+        state,
+        ...(!emitSessionState && { sdk_host_only: true as const }),
+        uuid: randomUUID(),
+        session_id: getSessionId(),
+      })
+    })
+    registerCleanup(async () => setSessionStateChangedListener(null))
+  }
 
   // Ctrl+C in -p mode: abort the in-flight query, then shut down gracefully.
   // gracefulShutdown persists session state and flushes analytics, with a
@@ -2204,9 +2248,7 @@ function runHeadlessStreaming(
 
               if (message.type === 'result') {
                 // Flush pending SDK events so they appear before result on the stream.
-                for (const event of drainSdkEvents()) {
-                  output.enqueue(event)
-                }
+                flushSdkEvents()
 
                 // Hold-back: don't emit result while background agents are running
                 const currentState = getAppState()
@@ -2226,9 +2268,7 @@ function runHeadlessStreaming(
               } else {
                 // Flush SDK events (task_started, task_progress) so background
                 // agent progress is streamed in real-time, not batched until result.
-                for (const event of drainSdkEvents()) {
-                  output.enqueue(event)
-                }
+                flushSdkEvents()
                 if (message.type === 'system' && message.subtype === 'init') {
                   const capabilities = localSdkCapabilities()
                   output.enqueue(capabilities ? { ...message, capabilities } : message)
@@ -2365,9 +2405,7 @@ function runHeadlessStreaming(
       do {
         // Drain SDK events (task_started, task_progress) before command queue
         // so progress events precede task_notification on the stream.
-        for (const event of drainSdkEvents()) {
-          output.enqueue(event)
-        }
+        flushSdkEvents()
 
         runPhase = 'draining_commands'
         await drainCommandQueue()
@@ -2457,9 +2495,7 @@ function runHeadlessStreaming(
         // command. The do-while drain above only runs while
         // waitingForAgents; once we're here the next drain would be the
         // top of the next run(), which won't come if input is idle.
-        for (const event of drainSdkEvents()) {
-          output.enqueue(event)
-        }
+        flushSdkEvents()
       }
       running = false
       // Start idle timer when we finish processing and are waiting for input
@@ -2850,6 +2886,7 @@ function runHeadlessStreaming(
           // SDK MCP server names from the initialize message
           // Populated by both browser and ProcessTransport sessions
           if (
+            (!initialized || !localSdk) &&
             message.request.sdkMcpServers &&
             message.request.sdkMcpServers.length > 0
           ) {
@@ -2875,6 +2912,7 @@ function runHeadlessStreaming(
             options,
             agents,
             getAppState,
+            localSdk,
           )
 
           // Enable prompt suggestions in AppState when SDK consumer opts in.
@@ -2888,6 +2926,7 @@ function runHeadlessStreaming(
           }
 
           if (
+            (!initialized || !localSdk) &&
             message.request.agentProgressSummaries &&
             getFeatureValue_CACHED_MAY_BE_STALE('tengu_slate_prism', true)
           ) {
@@ -4251,8 +4290,9 @@ async function handleInitializeRequest(
   },
   agents: AgentDefinition[],
   getAppState: () => AppState,
+  localSdk: boolean,
 ): Promise<void> {
-  if (initialized) {
+  if (initialized && !localSdk) {
     output.enqueue({
       type: 'control_response',
       response: {
@@ -4266,26 +4306,33 @@ async function handleInitializeRequest(
     return
   }
 
-  // Apply systemPrompt/appendSystemPrompt from stdin to avoid ARG_MAX limits
-  if (request.systemPrompt !== undefined) {
-    options.systemPrompt = request.systemPrompt
+  // A local host can re-initialize to obtain a fresh snapshot while a turn
+  // is running. Do not replay the initial system prompt or agent setup.
+  if (!initialized) {
+    // Apply systemPrompt/appendSystemPrompt from stdin to avoid ARG_MAX limits
+    if (request.systemPrompt !== undefined) {
+      options.systemPrompt = request.systemPrompt
+    }
+    if (request.appendSystemPrompt !== undefined) {
+      options.appendSystemPrompt = request.appendSystemPrompt
+    }
+    // Merge agents from stdin to avoid ARG_MAX limits
+    if (request.agents) {
+      const stdinAgents = parseAgentsFromJson(request.agents, 'flagSettings')
+      agents.push(...stdinAgents)
+    }
   }
-  if (request.appendSystemPrompt !== undefined) {
-    options.appendSystemPrompt = request.appendSystemPrompt
-  }
-  if (request.promptSuggestions !== undefined) {
+  // A reattaching host can opt in, but cannot turn off an existing opt-in.
+  if (
+    request.promptSuggestions === true ||
+    (!initialized && request.promptSuggestions === false)
+  ) {
     options.promptSuggestions = request.promptSuggestions
-  }
-
-  // Merge agents from stdin to avoid ARG_MAX limits
-  if (request.agents) {
-    const stdinAgents = parseAgentsFromJson(request.agents, 'flagSettings')
-    agents.push(...stdinAgents)
   }
 
   // Re-evaluate main thread agent after SDK agents are merged
   // This allows --agent to reference agents defined via SDK
-  if (options.agent) {
+  if (!initialized && options.agent) {
     // If main.tsx already found this agent (filesystem-defined), it already
     // applied systemPrompt/model/initialPrompt. Skip to avoid double-apply.
     const alreadyResolved = getMainThreadAgentType() === options.agent
@@ -4331,7 +4378,7 @@ async function handleInitializeRequest(
   const availableOutputStyles = await getAllOutputStyles(getCwd())
 
   const authMethod = getOpenAIAuthMethod()
-  if (request.hooks) {
+  if (!initialized && request.hooks) {
     const hooks: Partial<Record<HookEvent, HookCallbackMatcher[]>> = {}
     for (const [event, matchers] of Object.entries(request.hooks)) {
       hooks[event as HookEvent] = matchers.map(matcher => {
@@ -4346,9 +4393,10 @@ async function handleInitializeRequest(
     }
     registerHookCallbacks(hooks)
   }
-  if (request.jsonSchema) {
+  if (!initialized && request.jsonSchema) {
     setInitJsonSchema(request.jsonSchema)
   }
+  const appState = getAppState()
   const initResponse: SDKControlInitializeResponse = {
     commands: commands
       .filter(cmd => cmd.userInvocable !== false)
@@ -4376,26 +4424,34 @@ async function handleInitializeRequest(
   }
 
   if (isFastModeEnabled() && isFastModeAvailable()) {
-    const appState = getAppState()
     initResponse.fast_mode_state = getFastModeState(
       options.userSpecifiedModel ?? null,
       appState.fastMode,
     )
   }
 
+  const mode = appState.toolPermissionContext.mode
   output.enqueue({
     type: 'control_response',
     response: {
       subtype: 'success',
       request_id: requestId,
-      response: initResponse,
+      response: localSdk
+        ? {
+            ...initResponse,
+            current_permission_mode:
+              mode === 'auto' ? mode : toExternalPermissionMode(mode),
+            session_state: getSessionState(),
+          }
+        : initResponse,
+      ...(localSdk && {
+        pending_permission_requests: structuredIO.getPendingPermissionRequests(),
+      }),
     },
   })
 
-  // After the initialize message, check the auth status-
-  // This will get notified of changes, but we also want to send the
-  // initial state.
-  if (enableAuthStatus) {
+  // Send the initial auth status on the first initialize only.
+  if (!initialized && enableAuthStatus) {
     const authStatusManager = AwsAuthStatusManager.getInstance()
     const status = authStatusManager.getStatus()
     if (status) {

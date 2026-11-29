@@ -23,6 +23,7 @@ import {
   PermissionUpdateSchema,
   SDKMessageSchema,
   SDKPostTurnSummaryMessageSchema,
+  SDKSessionStateSchema,
   SDKStreamlinedTextMessageSchema,
   SDKStreamlinedToolUseSummaryMessageSchema,
   SDKUserMessageSchema,
@@ -89,6 +90,16 @@ export const SDKControlInitializeResponseSchema = lazySchema(() =>
         .optional()
         .describe('@internal CLI process PID for tmux socket isolation'),
       fast_mode_state: FastModeStateSchema().optional(),
+      current_permission_mode: PermissionModeSchema()
+        .optional()
+        .describe(
+          'The active permission mode when the host initializes or reattaches.',
+        ),
+      session_state: SDKSessionStateSchema()
+        .optional()
+        .describe(
+          'The live session state when the host initializes or reattaches.',
+        ),
     })
     .describe(
       'Response from session initialization with available commands, models, and account info.',
@@ -600,6 +611,9 @@ export const ControlResponseSchema = lazySchema(() =>
     subtype: z.literal('success'),
     request_id: z.string(),
     response: z.record(z.string(), z.unknown()).optional(),
+    pending_permission_requests: z
+      .array(z.lazy(() => SDKControlRequestSchema()))
+      .optional(),
   }),
 )
 

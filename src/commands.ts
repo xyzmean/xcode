@@ -143,6 +143,7 @@ import reloadPlugins from './commands/reload-plugins/index.js'
 import reloadSkills from './commands/reload-skills/index.js'
 import skillDoctor from './commands/skill-doctor/index.js'
 import scrollSpeed from './commands/scroll-speed/index.js'
+import focus from './commands/focus/index.js'
 import rewind from './commands/rewind/index.js'
 import heapDump from './commands/heapdump/index.js'
 import mockLimits from './commands/mock-limits/index.js'
@@ -293,6 +294,7 @@ const COMMANDS = memoize((): Command[] => [
   exit,
   fast,
   files,
+  focus,
   heapDump,
   help,
   ide,

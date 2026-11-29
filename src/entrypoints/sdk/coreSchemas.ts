@@ -336,14 +336,15 @@ export const PermissionResultSchema = lazySchema(() =>
 
 export const PermissionModeSchema = lazySchema(() =>
   z
-    .enum(['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk'])
+    .enum(['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'])
     .describe(
       'Permission mode for controlling how tool executions are handled. ' +
         "'default' - Standard behavior, prompts for dangerous operations. " +
         "'acceptEdits' - Auto-accept file edit operations. " +
         "'bypassPermissions' - Bypass all permission checks (requires allowDangerouslySkipPermissions). " +
         "'plan' - Planning mode, no actual tool execution. " +
-        "'dontAsk' - Don't prompt for permissions, deny if not pre-approved.",
+        "'dontAsk' - Don't prompt for permissions, deny if not pre-approved. " +
+        "'auto' - Use a model classifier to approve or deny permission prompts.",
     ),
 )
 
@@ -1825,12 +1826,17 @@ export const SDKTaskStartedMessageSchema = lazySchema(() =>
   }),
 )
 
+export const SDKSessionStateSchema = lazySchema(() =>
+  z.enum(['idle', 'running', 'requires_action']),
+)
+
 export const SDKSessionStateChangedMessageSchema = lazySchema(() =>
   z
     .object({
       type: z.literal('system'),
       subtype: z.literal('session_state_changed'),
-      state: z.enum(['idle', 'running', 'requires_action']),
+      state: SDKSessionStateSchema(),
+      sdk_host_only: z.literal(true).optional(),
       uuid: UUIDPlaceholder(),
       session_id: z.string(),
     })

@@ -217,6 +217,7 @@ export type GlobalConfig = {
    */
   customNotifyCommand?: string
   verbose: boolean
+  briefTranscript?: boolean
   customApiKeyResponses?: {
     approved?: string[]
     rejected?: string[]
@@ -631,6 +632,7 @@ export const GLOBAL_CONFIG_KEYS = [
   'autoUpdatesProtectedForNative',
   'theme',
   'verbose',
+  'briefTranscript',
   'preferredNotifChannel',
   'shiftEnterKeyBindingInstalled',
   'editorMode',
